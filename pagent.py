@@ -40,7 +40,7 @@ DEFAULT_API_KEY = ""  # 对应 PAGENT_API_KEY
 DEFAULT_MODEL = ""  # 对应 PAGENT_MODEL
 # ================================================================
 
-VERSION = "0.0.16"
+VERSION = "0.0.17"
 MAX_ROUNDS = 256         # 单轮工具往返上限（PAGENT_MAX_ROUNDS / --max-rounds 可覆盖）
 REPEAT_LIMIT = 3         # 同一工具调用连续重复几次判定为卡住（PAGENT_REPEAT_LIMIT）
 OUT_LIMIT = 60000        # 单条工具结果最大字符数
@@ -1161,11 +1161,45 @@ def _render_tables(text):
     return "\n".join(out)
 
 
+_IM_MARK = re.compile(r"<\|[^<>|\n]{0,40}\|>|</?(?:think|thinking)>|\[/?(?:think|thinking)\]",
+                      re.IGNORECASE)
+_MARK_HEADS = ("<|", "<think", "</think", "<thinking", "</thinking",
+              "[think", "[/think", "[thinking", "[/thinking")   # 可能被分片切开的标记开头
+
+
+def _hold_partial(s):
+    """结尾若是某个标记的一半，返回这段尾巴（留到下一片再判）；没有则返回空串。"""
+    m = re.search(r"<\|[^<>|\n]{0,40}$", s)
+    if m:
+        return m.group(0)
+    for head in _MARK_HEADS:
+        for k in range(len(head) - 1, 0, -1):   # 从长到短试前缀，避免只存下一个 "<"
+            if s.endswith(head[:k]):
+                return s[-k:]
+    return ""
+
+
+def _strip_im(s):
+    """丢掉模板标记本身，但保留标记之后的内容。
+
+    推理服务端常把模板标记当成正文的一部分流过来（ChatML 的 <|...|> 控制串，
+    以及模型自己吐出的 </think>）；终端不是 ChatML 渲染器，留着只会让人
+    以为输出坏了。开头就是标记时，连它后面补的空行一起吃掉，
+    否则回答前会多出两行空白。
+    """
+    out = _IM_MARK.sub("", s)
+    if out != s and _IM_MARK.match(s.lstrip()):
+        out = out.lstrip("\r\n")
+    return out
+
+
 class _Out:
     """流式打印：普通行立刻输出，疑似表格的行先攒着，等整块到齐再渲染。"""
 
     def __init__(self):
         self.buf, self.block, self.fence = "", [], False
+        self.hold = ""      # 上一片尾部没拼完的模板标记，下一片接上再判
+        self.blank = True   # 还没吐过正文：只被模板标记/空白填过的段丢掉
 
     def _emit(self, line):
         sys.stdout.write(_clean(line) + "\n")
@@ -1187,6 +1221,14 @@ class _Out:
             self.fence = not self.fence
 
     def feed(self, piece):
+        piece = _strip_im(self.hold + piece)
+        self.hold = _hold_partial(piece)    # 尾部可能是半个标记，留到下一片再判
+        if self.hold:
+            piece = piece[:-len(self.hold)]
+        if self.blank:
+            if not piece.strip():
+                return                      # 正文开始前的空白与孤立标记，不打印
+            self.blank = False
         self.buf += piece
         while "\n" in self.buf:
             line, self.buf = self.buf.split("\n", 1)
@@ -1194,7 +1236,10 @@ class _Out:
         sys.stdout.flush()
 
     def close(self):
-        """收尾：吐完攒着的表格；最后半行不加换行，留给调用方补。"""
+        """收尾：补上尾部残留，再吐完攒着的表格；最后半行不加换行，留给调用方补。"""
+        if self.hold:
+            self.buf += self.hold
+            self.hold = ""
         self._flush()
         if self.buf:
             sys.stdout.write(_clean(self.buf))
@@ -1265,7 +1310,7 @@ def chat_stream(messages, cfg):
     if seen["think"] or seen["text"]:
         sys.stdout.write(("\033[0m" if _TTY else "") + "\n\n")
         sys.stdout.flush()
-    body = _clean("".join(text))   # 拼接后可能有被分片拆散的代理对，先合回完整字符
+    body = _strip_im(_clean("".join(text)))   # 拼接后可能有被分片拆散的代理对，先合回完整字符
     if not body.strip() and not calls and junk:
         raise ApiError("流式响应格式异常（服务端未按 SSE 返回）：" + "".join(junk)[:400])
     calls = _norm_calls([calls[k] for k in sorted(calls)])
@@ -1337,9 +1382,12 @@ def trim(messages, cfg):
 def _text(msg):
     c = msg.get("content")
     if isinstance(c, str):
-        return _clean(c)
+        return _strip_im(_clean(c))
     if isinstance(c, list):
-        return _clean("".join(p.get("text", "") for p in c if isinstance(p, dict)))
+        return _strip_im(_clean("".join(p.get("text", "") for p in c if isinstance(p, dict))))
+    return ""
+    if isinstance(c, list):
+        return _strip_im(_clean("".join(p.get("text", "") for p in c if isinstance(p, dict))))
     return ""
 
 
@@ -1420,6 +1468,97 @@ def _rollback(messages):
 
 
 # ---------------------------------------------------------------- 入口
+
+# ---------------------------------------------------------------- 长期记忆与技能
+
+MAX_MEMORY_CHARS = 16000   # 单个记忆文件注入的上限，超出截断
+
+
+def _read_text(path, limit=MAX_MEMORY_CHARS):
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except (OSError, UnicodeDecodeError):
+        return ""
+    text = _clean(text).strip()
+    if len(text) > limit:
+        text = text[:limit] + "\n…［已截断，共 %d 字符］" % len(text)
+    return text
+
+
+def _memory_files(workdir):
+    """长期记忆候选：工作目录优先，再用户目录。返回 [(路径, 内容)]，去重、跳过读不到的。"""
+    home = os.path.expanduser("~")
+    cands = [os.path.join(workdir, "AGENTS.md"),
+             os.path.join(workdir, ".agents", "AGENTS.md"),
+             os.path.join(home, ".agents", "AGENTS.md")]
+    out, seen = [], set()
+    for p in cands:
+        real = os.path.realpath(p)
+        if real in seen or not os.path.isfile(p):
+            continue
+        seen.add(real)
+        text = _read_text(p)
+        if text:
+            out.append((p, text))
+    return out
+
+
+def _skill_meta(path):
+    """仅仍 SKILL.md 的 frontmatter（--- 之间的 name / description），正文按需 read_file。"""
+    name, desc = "", ""
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.read(8000).splitlines()
+    except (OSError, UnicodeDecodeError):
+        return name, desc
+    if not lines or lines[0].strip() != "---":
+        return name, desc
+    for ln in lines[1:60]:
+        if ln.strip() == "---":
+            break
+        key, _, val = ln.partition(":")
+        key = key.strip().lower()
+        if key == "name":
+            name = val.strip()
+        elif key == "description":
+            desc = val.strip()
+    return name, desc
+
+
+def _skills():
+    """用户目录下 `.agents/skills/*/SKILL.md`，只进索引不进全文。"""
+    root = os.path.join(os.path.expanduser("~"), ".agents", "skills")
+    out = []
+    if not os.path.isdir(root):
+        return out
+    for name in sorted(os.listdir(root)):
+        path = os.path.join(root, name, "SKILL.md")
+        if not os.path.isfile(path):
+            continue
+        nm, desc = _skill_meta(path)
+        out.append((nm or name, desc, path))
+    return out
+
+
+def build_system(workdir, base):
+    """系统提示词 = 基础提示 + 技能索引 + 长期记忆（工作目录优先）。
+
+    只把「有什么技能、在哪里」写进去，正文让模型自己 read_file，
+    否则一个 skills 目录就能把上下文吃掉大半。
+    """
+    parts, notes = [base], []
+    sk = _skills()
+    if sk:
+        parts.append("可用技能（需要时先 read_file 读全文再照做）："
+                       + "\n" + "\n".join("- %s：%s\n  路径：%s" % (n, d or "（无描述）", p)
+                                    for n, d, p in sk))
+        notes.append("技能 %d 个（来自用户目录 .agents/skills）" % len(sk))
+    for path, text in _memory_files(workdir):
+        parts.append("【长期记忆 · %s】\n%s" % (path, text))
+        notes.append("记忆 %s" % path)
+    return "\n\n".join(parts), notes
+
 
 def load_config(args):
     """优先级：命令行参数 > 环境变量 > pagent.local.py > 文件顶部 DEFAULT_* 常量。"""
@@ -1535,7 +1674,7 @@ def main(argv=None):
         sys.stderr.write("无法进入 %s: %s\n" % (cfg["workdir"], e))
         return 2
 
-    notice = args.system or DEFAULT_SYSTEM
+    notice, mem_notes = build_system(cfg["workdir"], args.system or DEFAULT_SYSTEM)
     messages = [{"role": "system", "content": notice}]
 
     def submit(line):
@@ -1556,8 +1695,12 @@ def main(argv=None):
         print(_dim(_status_line(messages, cfg) + "\n"), flush=True)
         return 0
 
+    banner = status(cfg, messages)
+    if mem_notes:
+        banner += "\n" + _dim("已加载：" + "；".join(mem_notes))
+
     if not interactive:
-        sys.stderr.write(status(cfg, messages) + "\n\n")
+        sys.stderr.write(banner + "\n\n")
         line = sys.stdin.read().strip()
         if not line:
             sys.stderr.write("stdin 为空\n")
@@ -1565,7 +1708,7 @@ def main(argv=None):
         rc = submit(line)
         return 0 if rc < 0 else rc
 
-    print(status(cfg, messages))
+    print(banner)
     print("\n命令: /status 状态  /exit 退出  /reset 清空历史  /tools 工具"
           "（Ctrl+C 连按 %d 次也可退出）\n" % QUIT_AT)
     while True:

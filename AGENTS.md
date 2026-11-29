@@ -45,8 +45,10 @@ python -c "import pagent; print(pagent._risk('rm -rf /tmp/x'))"   # -> '高危�
 | 工具 schema | `_fn()`、`TOOLS` | 发给服务端的 function schema，`/tools` 和用量统计都读它 |
 | HTTP | `ApiError`、`HINTS`、`_friendly()`、`_retry_after()`、`_backoff()`、`_post()`、`_payload()`、`chat()` | 唯一出口是 `_post()`，重试策略都在这里 |
 | 表格渲染 | `_cw/_w/_is_row/_cells/_pad/_wrap/_fit/_table_block/_render_tables`、`class _Out` | 全角宽度计算、按终端宽度折行、SSE 逐行攒块 |
+| 模板标记清洗 | `_IM_MARK`、`_MARK_HEADS`、`_hold_partial()`、`_strip_im()` | 去掉 ChatML `<\|…\|>` 与 `</think>`；`_hold_partial` 处理被分片切开的半个标记 |
 | 流式 | `chat_stream()` | 解析 SSE delta，攒 `tool_calls` 分片，思考段暗色打印 |
 | 上下文与轮次 | `trim()`、`run_turn()`、`_sig()`、`_norm_calls()`、`_rollback()` | 主循环；`trim()` 三级压缩策略 |
+| 长期记忆与技能 | `MAX_MEMORY_CHARS`、`_read_text()`、`_memory_files()`、`_skill_meta()`、`_skills()`、`build_system()` | 启动时拼进 system 消息：工目录 `AGENTS.md` > 工目录 `.agents/AGENTS.md` > `~/.agents/AGENTS.md`；skills 只进 `~/.agents/skills/*/SKILL.md` 的 name/description 索引 |
 | 入口 | `status()`、`main()` | argparse、REPL、slash 命令、单次 stdin 模式 |
 
 调用链：`main()` → `submit()` → `run_turn()` →（`chat` 或 `chat_stream`）→
@@ -121,6 +123,8 @@ user 与最后一次工具往返。
 - 流式表格是**攒齐整块再打印**（`class _Out`），所以「正文逐字流、表格整块出现」是
   设计行为，不是 bug。
 - 代码块（``` fenced）内的表格**故意不渲染**，原样输出。
+- 模型的文本进出都要过 `_strip_im()`：新增任何「把模型输出直接打印或回传给服务端」
+  的路径时别忘了；流式逐字打印还得走 `_Out.feed()`，它负责把被分片切开的标记攒完再判。
 - `read_file` 的输出带 `  42→ ` 行号前缀，它不属于文件内容；`edit_file` 的
   `old_string` 必须逐字符一致且唯一，否则报错不写盘。
 - 已知不支持：`/responses` 接口、`max_completion_tokens`（o1/gpt-5 系需自行改
