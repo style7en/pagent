@@ -81,7 +81,6 @@ _TTY = sys.stdout.isatty()
 _AUTO_YES = False
 _ROOT = {"path": os.getcwd(), "jail": True}
 _CTRL_C = {"n": 0}
-_USAGE = {"calls": 0, "in": 0, "out": 0, "est": 0}   # 累计 token 用量（est=估算次数）
 
 
 def _env(name, default=None, kind=str):
@@ -142,7 +141,7 @@ def _err(e):
 
 
 def _chars(messages):
-    """请求体字符数，服务端不给 usage 时用来估算输入 token。"""
+    """请求体字符数：用来算当前上下文占用（1 token ≈ 3 字符）。"""
     return sum(len(json.dumps(m, ensure_ascii=False)) for m in messages)
 
 
@@ -179,21 +178,6 @@ def _clean_obj(o):
     return o
 
 
-def _usage(usage, in_chars, out_chars):
-    """累计 token 用量。服务端回了 usage 就用真实值，否则按字符数估算。"""
-    _USAGE["calls"] += 1
-    p = c = None
-    if isinstance(usage, dict):
-        p, c = usage.get("prompt_tokens"), usage.get("completion_tokens")
-    if isinstance(p, int) and isinstance(c, int):
-        _USAGE["in"] += p
-        _USAGE["out"] += c
-        return
-    _USAGE["est"] += 1
-    _USAGE["in"] += in_chars // CHARS_PER_TOKEN
-    _USAGE["out"] += out_chars // CHARS_PER_TOKEN
-
-
 def _tok(n, force_k=False):
     """token 数转显示串：≥1024（或 force_k）按 1K=1024 换算，正好整 K 不带小数。
 
@@ -216,31 +200,13 @@ def _budget(cfg):
                - _fixed_chars(cfg), 4000)
 
 
-def _ctx_line(cfg):
-    """上下文配置（静态）：窗口、裁剪阈值、最大输出。"""
-    return "上下文   : 窗口 %s tokens · 裁剪阈值 %s · 最大输出 %s" % (
-        _tok(cfg["context"], True), _tok(_budget(cfg) // CHARS_PER_TOKEN, True),
-        _tok(cfg["max_output"], True))
-
-
-def _usage_line(messages, cfg):
-    """用量（动态）：请求数、输入输出 token、当前上下文已用与占比。"""
-    u = _USAGE
-    if u["calls"]:
-        head = "%d 次请求，输入 %s / 输出 %s tokens%s" % (
-            u["calls"], _tok(u["in"]), _tok(u["out"]),
-            "（其中 %d 次为估算）" % u["est"] if u["est"] else "")
-    else:
-        head = "本次会话还没有请求"
-    if not messages:
-        return "用量     : " + head
-    used = (_chars(messages) + _fixed_chars(cfg)) // CHARS_PER_TOKEN
-    cap = _budget(cfg) // CHARS_PER_TOKEN
+def _status_line(messages, cfg):
+    """状态：当前对话占上下文的用量与百分比（1K=1024）。"""
+    used = (_chars(messages or []) + _fixed_chars(cfg)) // CHARS_PER_TOKEN
     pct = used * 100.0 / cfg["context"] if cfg["context"] > 0 else 0.0
-    return "用量     : %s · 上下文已用 %s，%s（%s%%）%s" % (
-        head, _tok(used, True), _tok(cfg["context"], True),
-        "%.2f" % pct if pct < 1 else "%.1f" % pct,
-        "，已触发裁剪" if used >= cap else "")
+    return "状态     : 已用 %s / %s tokens（%s%%）" % (
+        _tok(used, True), _tok(cfg["context"], True),
+        "%.2f" % pct if pct < 1 else "%.1f" % pct)
 
 
 # ---------------------------------------------------------------- 路径沙箱
@@ -1033,9 +999,6 @@ def chat(messages, cfg):
     if not data.get("choices"):
         raise ApiError("响应无 choices：" + raw[:300])
     msg = (data["choices"][0] or {}).get("message") or {}
-    _usage(data.get("usage"), _chars(messages),
-           len(_text(msg)) + sum(len((c.get("function") or {}).get("arguments") or "")
-                                 for c in msg.get("tool_calls") or []))
     return data
 
 
@@ -1238,7 +1201,6 @@ def chat_stream(messages, cfg):
     text, calls, junk = [], {}, []
     seen = {"think": False, "text": False}
     out = _Out()
-    usage = None
     try:
         with _post(_payload(cfg, messages, True), cfg) as resp:
             for raw in resp:
@@ -1256,8 +1218,6 @@ def chat_stream(messages, cfg):
                     continue
                 if obj.get("error") and not obj.get("choices"):
                     raise ApiError(str(obj["error"])[:600])
-                if isinstance(obj.get("usage"), dict):
-                    usage = obj["usage"]   # 部分服务端在最后一个分片带用量
                 for ch in obj.get("choices") or []:
                     d = ch.get("delta") or {}
                     pieces = (
@@ -1303,8 +1263,6 @@ def chat_stream(messages, cfg):
     if not body.strip() and not calls and junk:
         raise ApiError("流式响应格式异常（服务端未按 SSE 返回）：" + "".join(junk)[:400])
     calls = _norm_calls([calls[k] for k in sorted(calls)])
-    _usage(usage, _chars(messages),
-           len(body) + sum(len(c["function"]["arguments"]) for c in calls))
     return body, calls
 
 
@@ -1523,27 +1481,14 @@ def load_config(args):
 
 
 def status(cfg, messages=None):
-    key = cfg["api_key"]
-    masked = key[:4] + "…" + key[-4:] if len(key) > 12 else "****"
     return "\n".join([
         "pagent %s" % VERSION,
         "工作目录 : %s" % cfg["workdir"],
         "Provider : %s" % cfg["base_url"],
         "模型     : %s" % cfg["model"],
-        "鉴权     : Bearer %s" % masked,
-        _ctx_line(cfg),
-        "轮次     : 最多 %d 轮工具往返，同一调用连续 %d 次即停" % (
-            cfg["max_rounds"], cfg["repeat_limit"]),
-        "请求     : 超时 %.0fs，最多尝试 %d 次（429 最多 %d 次），%s" % (
-            cfg["timeout"], cfg["retries"], cfg["retries_429"],
-            "流式" if cfg["stream"] else "非流式"),
         "工具     : %s" % ("、".join(t["function"]["name"] for t in TOOLS)
                           if cfg["tools"] else "已禁用"),
-        "确认策略 : %s" % ("全部自动批准（--yes）" if _AUTO_YES
-                          else "仅越界写、不可逆删、改写历史、管道喂解释器、改系统配置需批准"
-                               + ("；本会话已授权：" + "、".join(sorted(_GRANTS["always"]))
-                                  if _GRANTS["always"] else "")),
-        _usage_line(messages, cfg),
+        _status_line(messages, cfg),
     ])
 
 

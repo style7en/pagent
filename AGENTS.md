@@ -38,7 +38,7 @@ python -c "import pagent; print(pagent._risk('rm -rf /tmp/x'))"   # -> '高危�
 |---|---|---|
 | 默认配置 | `DEFAULT_*`、`VERSION`、`MAX_ROUNDS`、`CHUNK`、`RETRY_*` | 所有可调常量的单一来源，每个都注明对应环境变量 |
 | 配置读取 | `_env()`、`_local_cfg()`、`load_config()` | 四层优先级合并成 `cfg` 字典 |
-| token 与用量 | `_chars()`、`_fixed_chars()`、`_budget()`、`_usage()`、`_tok()`、`_usage_line()` | 按字符估算 token；`_budget()` 是裁剪阈值，`trim()` 与 `/status` 共用同一个算法 |
+| token 与上下文 | `_chars()`、`_fixed_chars()`、`_budget()`、`_tok()`、`_status_line()` | 按字符估算 token；`_budget()` 是裁剪阈值，`trim()` 与 `/status` 共用同一个算法；`_status_line()` 只报已用/窗口/百分比 |
 | 沙箱 | `_ROOT`、`_inside()`、`_resolve()` | 四个文件工具的路径围栏；`--allow-outside` 关掉 |
 | 高危命令识别 | `SYSTEM_CMDS`、`DELETE_CMDS`、`READ_ONLY`、`_git()`、`_repo_root()`、`_recoverable()`、`_dirty()`、`_risk_delete()`、`_risk_move()`、`_risk_git()`、`_risk_redirect()`、`_risk_segment()`、`_risk()`、`_cmd_head()`、`_confirm()`、`_GRANTS` | 静态规则，返回「高危原因」或 `""`；删除类靠 `git ls-files`/`git status` 判可撤回性 |
 | 工具实现 | `tool_shell/search/read/write/edit/list` + `_run_tool()` | 全部返回字符串；错误也是字符串，不抛异常 |
@@ -98,8 +98,9 @@ python -c "import pagent; print(pagent._risk('rm -rf /tmp/x'))"   # -> '高危�
 更新 README 的工具表与 `/status` 无关（`status()` 自动遍历 `TOOLS`）。
 
 **加一个可配置项**：顶部加 `DEFAULT_` 或字面量默认值 → 在 `load_config()` 里按
-「CLI > `PAGENT_*` > local > 默认」的顺序取值塞进 `cfg` → 若影响请求，记得让
-`/status` 能看到 → README 补环境变量行。
+「CLI > `PAGENT_*` > local > 默认」的顺序取值塞进 `cfg` → README 补环境变量行。
+（`/status` 有意只打印工作目录、接口、模型、工具开关和上下文占用；
+超时的重试、轮数这类静态配置不在那里重复，不要为了加配置而撑大 `/status`。）
 
 **改请求/重试行为**：只改 `_post()` 与 `_payload()`。注意 429 走 `cfg["retries_429"]`
 的更高上限，`Retry-After` 采纳上限是 `RETRY_AFTER_MAX`。
