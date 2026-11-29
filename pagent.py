@@ -40,7 +40,7 @@ DEFAULT_API_KEY = ""  # 对应 PAGENT_API_KEY
 DEFAULT_MODEL = ""  # 对应 PAGENT_MODEL
 # ================================================================
 
-VERSION = "0.0.15"
+VERSION = "0.0.16"
 MAX_ROUNDS = 256         # 单轮工具往返上限（PAGENT_MAX_ROUNDS / --max-rounds 可覆盖）
 REPEAT_LIMIT = 3         # 同一工具调用连续重复几次判定为卡住（PAGENT_REPEAT_LIMIT）
 OUT_LIMIT = 60000        # 单条工具结果最大字符数
@@ -70,9 +70,10 @@ DEFAULT_SYSTEM = (
     "长内容不要用 shell 拼接。"
     "文件工具仅限工作目录内，越界会被拒，优先用相对路径。"
     "shell 在本机执行（Linux 走 sh -c，Windows 走 cmd /c），命令按平台写。"
-    "普通命令直接执行；只有高危命令才需批准（删除覆盖、改权限、改系统配置、关机、"
-    "格式化、下载即执行、改写 git 历史、写工作目录外），批准前用一句话说明风险。"
-    "write_file 覆盖已有文件同样要批准，新建或追加不用。被拒绝就换更安全的方案。"
+    "普通命令（沙箱内改权限、关进程、装包、覆盖文件都在此列）直接执行，不必先征求同意。"
+    "只有这几类需要请求批准：写工作目录之外、删未被 git 跟踪的内容、改写远端或本地"
+    "git 历史、把网络内容喲给解释器执行、改动系统配置。批准前用一句话说明风险。"
+    "被拒绝就换更安全的方案。"
     "任务不明确先澄清，完成后用两三句话总结。始终用中文、简洁回答。"
 )
 
@@ -261,22 +262,90 @@ def _resolve(path):
 
 # ---------------------------------------------------------------- 高危命令识别
 
-# 一律要求确认的命令词（切段后的首个命令，含 Windows 别名）
-RISKY_CMDS = set("""
-    rm rmdir rd del erase shred unlink
-    chmod chown chgrp sudo su doas runas takeown icacls
-    reg regedit sc systemctl service launchctl netsh bcdedit
+# 判定原则（只有两条，其余一律放行）：
+#   需要确认 = 影响越出「工作目录 + 本任务」 或 结果无法用 git / 重跑撤回
+# 所以沙箱内的可逆动作（改权限、关进程、装包、覆盖文件）不打断用户。
+# 一律确认：改动整台机器、或作用范围超出工作目录
+SYSTEM_CMDS = set("""
     shutdown reboot halt poweroff
     dd mkfs format diskpart fdisk parted
-    kill killall pkill taskkill crontab schtasks
-    remove-item remove-itemproperty clear-content stop-process stop-service
-    restart-computer stop-computer set-executionpolicy invoke-expression iex
-    format-volume clear-disk remove-partition
+    sudo su doas runas
+    reg regedit sc systemctl service launchctl netsh bcdedit
 """.split())
+# 删除类：先问 git 能不能撤回，能撤回就不打扰（见 _risk_delete）
+DELETE_CMDS = set("""
+    rm rmdir rd del erase shred unlink
+    remove-item remove-itemproperty clear-content
+""".split())
+# 只读子命令：sc query、systemctl status 不改状态，直接放行
+READ_ONLY = ("query", "status", "show", "list", "get", "info", "help", "version", "print")
 STDIN_EXECUTORS = {"sh", "bash", "zsh", "dash", "python", "python3", "node", "perl", "ruby", "iex"}
 SHELL_WRAPPERS = {"cmd", "powershell", "pwsh", "sh", "bash", "zsh", "dash", "env"}
 SAFE_REDIRECTS = {"/dev/null", "/dev/zero", "/dev/stdout", "/dev/stderr", "/dev/tty",
                   "nul", "nul:", "$null", "con"}
+
+
+def _git(args, cwd=None):
+    """跑 git 并返回 (returncode, stdout)；git 不可用返回 None。"""
+    try:
+        p = subprocess.run(["git"] + list(args), cwd=cwd,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8)
+    except Exception:
+        return None
+    return p.returncode, p.stdout.decode("utf-8", "replace")
+
+
+def _read_only(rest):
+    """首个非选项参数是查询动词（sc query / systemctl status）就不算改动系统。"""
+    for t in rest:
+        if t.startswith("-"):
+            continue
+        return os.path.basename(t).lower().startswith(READ_ONLY)
+    return False
+
+
+_GIT_ROOT = {}  # 目录 -> 仓库根（空串表示不在仓库），避免重复探测
+
+
+def _repo_root(path):
+    d = path if os.path.isdir(path) else os.path.dirname(path)
+    if d not in _GIT_ROOT:
+        code, out = _git(["rev-parse", "--show-toplevel"], cwd=d) or (1, "")
+        _GIT_ROOT[d] = out.strip() if code == 0 else ""
+    return _GIT_ROOT[d]
+
+
+def _recoverable(path):
+    """路径内容能否用 git 撤回：在仓库里、被跟踪、且工作区干净。"""
+    root = _repo_root(path)
+    if not root:
+        return False
+    rel = os.path.relpath(path, root).replace("\\", "/")
+    code, out = _git(["ls-files", "--", rel], cwd=root) or (1, "")
+    if code != 0 or not out.strip():
+        return False                        # 未被跟踪，删了找不回
+    code, out = _git(["status", "--porcelain", "--", rel], cwd=root) or (0, "")
+    return not (code == 0 and out.strip())   # 有未提交改动，删了就真丢了
+
+
+def _dirty():
+    """工作区是否有未提交改动；没有 git 时按「无改动」处理。"""
+    code, out = _git(["status", "--porcelain"]) or (1, "")
+    return code == 0 and bool(out.strip())
+
+
+def _risk_delete(rest):
+    """删除：目标内容能被 git 撤回就放行，否则申请。"""
+    targets = [t for t in rest if not t.startswith("-")]
+    if not targets:
+        return "删除未指明目标"
+    for t in targets:
+        p = os.path.abspath(os.path.expanduser(t.strip('"\'')))
+        if not os.path.exists(p):
+            continue
+        if not _recoverable(p):
+            return "删除未被 git 跟踪或有未提交改动的 %s" % t
+    return ""
 
 
 def _risk_move(rest):
@@ -298,6 +367,8 @@ def _risk_git(rest):
     if sub == "push" and any(f in ("--force", "-f", "--mirror", "--force-with-lease")
                              for f in flags):
         return "强推会覆盖远端历史"
+    if sub == "push" and "--delete" in flags:
+        return "删除远端分支"
     if sub == "reset" and "--hard" in flags:
         return "git reset --hard 会丢弃未提交的改动"
     if sub == "clean" and any(f.startswith("-") and "f" in f for f in flags):
@@ -306,10 +377,10 @@ def _risk_git(rest):
         return "改写 git 历史"
     if sub == "rebase" and "-i" in flags:
         return "交互式 rebase 会改写历史"
-    if sub == "restore":
-        return "git restore 会丢弃工作区未提交的改动"
-    if sub == "checkout" and any(f in (".", "--", "-f") for f in flags):
-        return "会丢弃工作区未提交的改动"
+    # restore/checkout/switch 只在真会丢东西时申请；建新分支不丢东西
+    if sub in ("restore", "checkout", "switch") and "-b" not in flags and "-c" not in \
+            flags and "--create" not in flags and _dirty():
+        return "丢弃未提交的改动"
     return ""
 
 
@@ -325,7 +396,7 @@ def _risk_redirect(cmd):
     return ""
 
 
-def _risk_segment(seg, depth):
+def _risk_segment(seg, depth, first=False):
     try:
         tokens = shlex.split(seg, posix=(os.name != "nt"))
     except ValueError:
@@ -338,31 +409,46 @@ def _risk_segment(seg, depth):
     rest = tokens[1:]
 
     if head in STDIN_EXECUTORS and not rest:
-        return "把管道内容直接交给解释器执行"
+        # 只有出现在管道后面才危险；裸 `sh`/`iex` 开头只是打开 REPL，不改动任何东西
+        return "" if first else "把管道内容直接交给解释器执行"
     if head in SHELL_WRAPPERS:   # cmd /c、sh -c、powershell -Command 里的内容继续解析
         for i, t in enumerate(rest):
             if t.lower() in ("-c", "/c", "-command"):
                 return _risk(" ".join(rest[i + 1:]).strip().strip("\"'"), depth + 1)
         return _risk(" ".join(rest), depth + 1) if rest else ""
 
-    if head in RISKY_CMDS or head.startswith("mkfs"):
-        return "高危命令 %s" % head
-    if head in ("find", "xargs") and any(os.path.basename(t) in RISKY_CMDS or t == "-delete"
-                                         for t in rest):
-        return "通过 %s 执行删除" % head
+    if head in DELETE_CMDS:
+        return _risk_delete(rest)
+    if (head in SYSTEM_CMDS or head.startswith("mkfs")) and not _read_only(rest):
+        return "改动整台机器的状态（%s）" % head
+    if head in ("find", "xargs") and any(os.path.basename(t) in DELETE_CMDS
+                                           or t == "-delete" for t in rest):
+        return "通过 %s 批量删除文件" % head
     if head in ("mv", "move", "ren", "rename"):
         return _risk_move(rest)
     if head == "git":
         return _risk_git(rest)
-    if head in ("pip", "pip3") and "uninstall" in rest:
-        return "卸载 Python 包"
-    if head in ("npm", "pnpm", "yarn") and any(a in ("-g", "--global") for a in rest):
-        return "全局安装/卸载 node 包"
+    return ""
+
+
+def _cmd_head(cmd):
+    """取第一个命令词，作为「同类授权」的键。"""
+    for seg in re.split(r"\|\||&&|;|\||\n", cmd):
+        seg = seg.strip()
+        if not seg:
+            continue
+        try:
+            tok = shlex.split(seg, posix=(os.name != "nt"))
+        except ValueError:
+            tok = seg.split()
+        if tok:
+            head = os.path.basename(tok[0].strip("\"'")).lower()
+            return head[:-4] if head.endswith(".exe") else head
     return ""
 
 
 def _risk(cmd, depth=0):
-    """静态判断命令是否高危，返回原因；安全返回 ""。
+    """静态判断命令是否需要用户批准，返回原因；安全返回 ""。
 
     能力边界：只做静态识别，python -c / 编译执行等无法覆盖；
     宁可漏判也不误判（误判会让用户每次都被打断）。
@@ -373,8 +459,8 @@ def _risk(cmd, depth=0):
         reason = _risk(m.group(1) or m.group(2) or "", depth + 1)
         if reason:
             return reason
-    for seg in re.split(r"\|\||&&|;|\||\n", cmd):
-        reason = _risk_segment(seg.strip(), depth) if seg.strip() else ""
+    for i, seg in enumerate(re.split(r"\|\||&&|;|\||\n", cmd)):
+        reason = _risk_segment(seg.strip(), depth, first=(i == 0)) if seg.strip() else ""
         if reason:
             return reason
     return _risk_redirect(cmd)
@@ -382,18 +468,36 @@ def _risk(cmd, depth=0):
 
 # ---------------------------------------------------------------- 工具实现
 
-def _confirm(question):
+_GRANTS = {"always": set(), "asked": {}}   # 会话内已授权的命令名 / 本轮已问过的结论
+
+
+def _confirm(question, key=""):
+    """申请批准。a = 本会话内同类命令都允许；同一轮里同一命令名只问一次。"""
     if _AUTO_YES:
         print("  [自动批准]", question)
         return True
+    if key and key in _GRANTS["always"]:
+        return True
+    if key and key in _GRANTS["asked"]:
+        return _GRANTS["asked"][key]
     if not sys.stdin.isatty():
         print("  [非交互环境，拒绝执行]", question)
+        _GRANTS["asked"][key] = False
         return False
     print("  " + question)
     try:
-        return input("  允许执行? [y/N] ").strip().lower() in ("y", "yes")
+        ans = input("  允许执行? [y/N/a=本会话同类都允许] ").strip().lower()
     except EOFError:
         return False
+    ok = ans in ("y", "yes")
+    if ans in ("a", "always"):
+        ok = True
+        if key:
+            _GRANTS["always"].add(key)
+            print("  [本会话内同类命令不再询问：%s]" % key)
+    if key:
+        _GRANTS["asked"][key] = ok
+    return ok
 
 
 def _decode(raw):
@@ -447,7 +551,7 @@ def tool_shell(a):
     if not cmd.strip():
         return "错误：command 为空"
     reason = _risk(cmd)
-    if reason and not _confirm("$ %s\n  高危：%s" % (cmd, reason)):
+    if reason and not _confirm("$ %s\n  高危：%s" % (cmd, reason), _cmd_head(cmd)):
         return "用户拒绝了该命令，未执行。请换一种方式或询问用户。"
     try:
         timeout = min(max(float(a.get("timeout", 120)), 1.0), 3600.0)
@@ -679,9 +783,10 @@ def tool_write(a):
         old = 0
         with suppress(OSError):
             old = os.path.getsize(path)
-        if not _confirm("覆盖已有文件 %s（原 %d 字节 → 新 %d 字节）"
-                        % (path, old, len(str(content).encode("utf-8", "replace")))):
-            return "用户拒绝了覆盖写入，文件未修改。可改用 mode=append 或询问用户。"
+        # 沙箱内的覆盖写入不再逐次申请：这是任务本身的常规动作，
+        # 逐次弹框只会让人闭眼按 y。只把变化摘要打出来供事后复核。
+        print(_dim("  覆盖 %s（原 %d 字节 → 新 %d 字节）"
+                    % (path, old, len(str(content).encode("utf-8", "replace")))))
     try:
         parent = os.path.dirname(path)
         if parent and not os.path.isdir(parent):
@@ -1313,6 +1418,7 @@ def _sig(calls):
 def run_turn(messages, cfg):
     limit, repeat = cfg["max_rounds"], cfg["repeat_limit"]
     last, streak = None, 0
+    _GRANTS["asked"] = {}   # 新的用户请求：同类命令重新问
     for _ in range(limit):
         trim(messages, cfg)
         if cfg["stream"]:
@@ -1445,7 +1551,9 @@ def status(cfg, messages=None):
         "工具     : %s" % ("、".join(t["function"]["name"] for t in TOOLS)
                           if cfg["tools"] else "已禁用"),
         "确认策略 : %s" % ("全部自动批准（--yes）" if _AUTO_YES
-                          else "仅高危命令需批准，普通命令直接执行"),
+                          else "仅越界写、不可逆删、改写历史、管道喂解释器、改系统配置需批准"
+                               + ("；本会话已授权：" + "、".join(sorted(_GRANTS["always"]))
+                                  if _GRANTS["always"] else "")),
         _usage_line(messages, cfg),
     ])
 
@@ -1536,7 +1644,9 @@ def main(argv=None):
                 return 0
             elif line == "/reset":
                 messages = [{"role": "system", "content": notice}]
-                print("[历史已清空]\n")
+                _GRANTS["always"].clear()
+                _GRANTS["asked"] = {}
+                print("[历史已清空，同类授权一并收回]\n")
             elif line == "/status":
                 print(status(cfg, messages) + "\n")
             elif line == "/tools":

@@ -88,7 +88,7 @@ echo "这个项目是做什么的？" | python pagent.py
 | 命令 | 作用 |
 |---|---|
 | `/status` | 查看当前配置、token 用量与上下文占用百分比 |
-| `/reset` | 清空对话历史 |
+| `/reset` | 清空对话历史（同时收回会话内的同类授权） |
 | `/tools` | 列出可用工具 |
 | `/exit` | 退出（`/quit`、`/q` 同义） |
 | `Ctrl+C` ×3 | 连按三次退出；只按一次是取消当前任务 |
@@ -177,19 +177,54 @@ echo "这个项目是做什么的？" | python pagent.py
 
 ## 安全策略
 
-**普通命令直接执行，只有高危命令才请求确认。** 判定为高危的情况：
+**默认全部直接执行，只有真正会丢东西的命令才请求确认。** 判定只看两条：
 
-- 删除/权限/系统类命令：`rm`、`del`、`rmdir`、`chmod`、`sudo`、`reg`、`systemctl`、
-  `shutdown`、`dd`、`mkfs`、`format`、`kill` 等，以及 PowerShell 的 `Remove-Item`、`Stop-Process`
-- 改写历史：`git push --force`、`git reset --hard`、`git clean -f`、`git restore`
-- 管道执行：`curl ... | sh`、`wget ... | bash`、`bash -c "..."` 里的内容
-- 越界写入：`>` / `>>` 重定向到工作目录之外，或 `mv` 目标已存在/越界
+```
+需要确认 = 影响越出「工作目录 + 本任务」  或  结果无法用 git / 重跑撤回
+```
+
+### 需要确认的五类
+
+| 类别 | 触发条件 |
+|---|---|
+| 越出沙箱的写 | `>` / `>>` 写到工作目录外；`mv` 目标越界或已存在会被覆盖 |
+| 不可逆的删 | 删除**未被 git 跟踪**或有未提交改动的文件（`rm`、`Remove-Item`、`find -delete`）；`git clean -f`、`git reset --hard` |
+| 改写共享历史 | `git push --force` / `--mirror` / `--delete`、`git filter-branch` / `filter-repo`、`git rebase -i` |
+| 执行不可信代码 | 管道把内容喂给裸解释器：`curl ... \| sh`、`wget ... \| bash` |
+| 改动整台机器 | `shutdown`/`reboot`、`dd`/`mkfs`/`format`/`diskpart`、`sudo`/`runas`、`systemctl`/`service`/`sc`/`reg`/`netsh`/`bcdedit` 的**写**操作 |
+
+判定细则：
+
+- **删除看 git**：目标被跟踪且工作区干净 → 能 `git restore` 撤回，不问；
+  未被跟踪、或有未提交改动 → 会真丢东西，问。
+- **只读子命令放行**：`sc query`、`systemctl status`、`reg query` 这类不改状态，直接跑。
+- **git 丢弃类看工作区**：`git restore` / `checkout` / `switch` 只在工作区真有未提交
+  改动时才问（`git diff` 为空就直接执行）；`git checkout -b` 不丢东西，不问。
+
+### 不再打断你的事
+
+以前见命令词就拦，现在这些直接执行（只在终端里打印结果供复核）：
+
+| 放行 | 理由 |
+|---|---|
+| `chmod` `chown` `icacls` `takeown` | 沙箱内改权限，不影响数据 |
+| `kill` `taskkill` `Stop-Process` | 关进程不毁数据，杀掉自己起的 dev server 是正常操作 |
+| `pip uninstall`、`npm i -g` | 重装即可撤回 |
+| `crontab`、`iex` | 单独出现没有破坏性 |
+| `write_file` 覆盖沙箱内文件 | 这本来就是任务要干的事；逐次弹框只会让人闭眼按 y |
+
+确认时可选：`y` 允许一次 / `N` 拒绝 / **`a` 本会话内同类命令（按命令名）全部允许**。
+`/status` 会列出已授予的同类授权，`/reset` 一并收回。
 
 文件工具的路径被限制在工作目录内（`--allow-outside` 可放开）。
 
 > 注意：`shell` 本身不受路径沙箱约束，沙箱只管四个文件工具。高危识别是静态规则，
 > `python -c "import shutil; shutil.rmtree('.')"` 这类藏在解释器里的调用判断不出来。
 > 需要强隔离请用容器或降权运行。
+>
+> 删除类判定会调 `git`（`ls-files` / `status`）；没装 git 或不在仓库里时，删除一律
+> 当作不可撤回处理（宁多问一句）。非交互（管道）模式下高危命令自动**拒绝**，需要
+> 自动批准用 `-y`。
 
 ## 其它机制
 
