@@ -201,12 +201,18 @@ def _budget(cfg):
 
 
 def _status_line(messages, cfg):
-    """状态：当前对话占上下文的用量与百分比（1K=1024）。"""
+    """状态：当前对话占上下文的用量与百分比（1K=1024）。
+
+    算上每次请求固定携带的 tools schema，跟真实请求对得上；
+    达到裁剪阈值时追加提醒，提示可以 /reset。
+    """
     used = (_chars(messages or []) + _fixed_chars(cfg)) // CHARS_PER_TOKEN
+    cap = _budget(cfg) // CHARS_PER_TOKEN
     pct = used * 100.0 / cfg["context"] if cfg["context"] > 0 else 0.0
-    return "状态     : 已用 %s / %s tokens（%s%%）" % (
+    return "上下文 %s / %s tokens（%s%%）%s" % (
         _tok(used, True), _tok(cfg["context"], True),
-        "%.2f" % pct if pct < 1 else "%.1f" % pct)
+        "%.2f" % pct if pct < 1 else "%.1f" % pct,
+        "，已触发裁剪，可 /reset" if used >= cap else "")
 
 
 # ---------------------------------------------------------------- 路径沙箱
@@ -1488,7 +1494,7 @@ def status(cfg, messages=None):
         "模型     : %s" % cfg["model"],
         "工具     : %s" % ("、".join(t["function"]["name"] for t in TOOLS)
                           if cfg["tools"] else "已禁用"),
-        _status_line(messages, cfg),
+        "状态     : %s" % _status_line(messages, cfg),
     ])
 
 
@@ -1546,6 +1552,8 @@ def main(argv=None):
                 print("\n[已中断]")
                 return -1
             return -1 if _ctrl_c(True) else 0
+        # 每轮结束用浅色补一行状态，跟回答内容区分开
+        print(_dim(_status_line(messages, cfg) + "\n"), flush=True)
         return 0
 
     if not interactive:
