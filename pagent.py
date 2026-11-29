@@ -1538,7 +1538,7 @@ def status(cfg, messages=None):
                       "default": "（代码默认值）"}[src[k]]
     return "\n".join([
         "pagent %s" % VERSION,
-        "工作目录 : %s（%s）" % (cfg["workdir"], "沙箱开启" if cfg["jail"] else "无限制"),
+        "工作目录 : %s" % cfg["workdir"],
         "Provider : %s%s" % (cfg["base_url"], mark("base_url")),
         "模型     : %s%s" % (cfg["model"], mark("model")),
         "鉴权     : Bearer %s%s" % (masked, mark("key")),
