@@ -14,6 +14,7 @@ PAGENT_RETRIES(3)、PAGENT_RETRIES_429(比 PAGENT_RETRIES 多 5 次)。
 
 import argparse
 import fnmatch
+import glob
 import http.client
 import json
 import locale
@@ -79,7 +80,7 @@ DEFAULT_SYSTEM = (
 
 _TTY = sys.stdout.isatty()
 _AUTO_YES = False
-_ROOT = {"path": os.getcwd(), "jail": True}
+_ROOT = {"path": os.getcwd(), "jail": True, "extra": set()}   # extra = 只读的沙箱例外目录
 _CTRL_C = {"n": 0}
 
 
@@ -225,10 +226,14 @@ def _inside(path, root):
         return False
 
 
-def _resolve(path):
+def _resolve(path, write=False):
+    """路径检查。write=True 时只能落在工作目录内；只读还允许 _ROOT["extra"] 里的例外目录
+    （用户级技能目录在 ~/.agents/skills 下，不在工作目录里，但仍需可读）。
+    """
     p = os.path.abspath(os.path.expanduser(path or "."))
     if _ROOT["jail"] and not _inside(p, _ROOT["path"]):
-        return None, "错误：路径越界，只允许在 %s 内操作（--allow-outside 可放行）" % _ROOT["path"]
+        if write or not any(_inside(p, r) for r in _ROOT["extra"]):
+            return None, "错误：路径越界，只允许在 %s 内操作（--allow-outside 可放行）" % _ROOT["path"]
     return p, None
 
 
@@ -306,27 +311,38 @@ def _dirty():
     return code == 0 and bool(out.strip())
 
 
-def _risk_delete(rest):
-    """删除：目标内容能被 git 撤回就放行，否则申请。"""
+def _risk_delete(rest, base=None):
+    """删除：目标内容能被 git 撤回就放行，否则申请。
+
+    base 是 cd 之后的相对路径基点；带通配符的目标先展开，
+    否则 `rm -rf *` 会因为「* 不是现存文件」而被当成无风险。
+    """
     targets = [t for t in rest if not t.startswith("-")]
     if not targets:
         return "删除未指明目标"
+    base = base or _ROOT["path"]
     for t in targets:
-        p = os.path.abspath(os.path.expanduser(t.strip('"\'')))
-        if not os.path.exists(p):
-            continue
-        if not _recoverable(p):
-            return "删除未被 git 跟踪或有未提交改动的 %s" % t
+        raw = os.path.expanduser(t.strip('"\''))
+        p = raw if os.path.isabs(raw) else os.path.join(base, raw)
+        if any(c in raw for c in "*?["):
+            hits = glob.glob(p)
+        else:
+            hits = [p] if os.path.exists(p) else []
+        for h in hits:
+            if os.path.isdir(h) or os.path.exists(h):
+                if not _recoverable(h):
+                    return "删除未被 git 跟踪或有未提交改动的 %s" % t
     return ""
 
 
-def _risk_move(rest):
+def _risk_move(rest, base=None):
     """mv/move/ren：只有目标越界或已存在（会被覆盖）才算高危。"""
     args = [t for t in rest if not t.startswith("-")]
     if len(args) < 2:
         return ""
     dest = args[-1]
-    p, err = _resolve(dest)
+    base = base or _ROOT["path"]
+    p, err = _resolve(dest if os.path.isabs(dest) else os.path.join(base, dest))
     if err:
         return "移动目标在工作目录之外（%s）" % dest
     if os.path.exists(p):
@@ -356,25 +372,55 @@ def _risk_git(rest):
     return ""
 
 
-def _risk_redirect(cmd):
+def _risk_redirect(cmd, base=None):
     """写入工作目录之外的重定向（>/>>）算高危。"""
+    base = base or _ROOT["path"]
     for m in re.finditer(r"(?<![0-9&])>>?\s*([^\s;&|<>()]+)", cmd):
         target = m.group(1).strip("\"'")
         if target.lower() in SAFE_REDIRECTS:
             continue
-        _, err = _resolve(target)
+        p = target if os.path.isabs(target) else os.path.join(base, target)
+        _, err = _resolve(p)
         if err:
             return "重定向写入工作目录之外（%s）" % target
     return ""
 
 
-def _risk_segment(seg, depth, first=False):
+def _head_of(seg):
+    """单个片段的命令词（已转小写、去掉 .exe）。"""
+    try:
+        tok = shlex.split(seg, posix=(os.name != "nt"))
+    except ValueError:
+        tok = seg.split()
+    if not tok:
+        return ""
+    head = os.path.basename(tok[0].strip("\"'")).lower()
+    return head[:-4] if head.endswith(".exe") else head
+
+
+def _shift_base(seg, base):
+    """跟踪 cd：后面的相对路径以新目录为基点，否则 `cd src && rm x.py`
+    会拿 cwd 下的 x.py 去判可撤回性，该问的没问。"""
+    try:
+        tok = shlex.split(seg, posix=(os.name != "nt"))
+    except ValueError:
+        tok = seg.split()
+    if len(tok) < 2 or tok[0].lower() not in ("cd", "chdir", "pushd", "set-location"):
+        return base
+    target = os.path.expanduser(tok[1].strip("\"'"))
+    if not target or target == "-" or target.startswith("$"):
+        return base
+    return target if os.path.isabs(target) else os.path.join(base, target)
+
+
+def _risk_seg(seg, depth=0, first=False, base=None):
+    """解析单个命令片段，返回 (高危原因, 命令词)；安全时 ("", "")。"""
     try:
         tokens = shlex.split(seg, posix=(os.name != "nt"))
     except ValueError:
         tokens = seg.split()
     if not tokens:
-        return ""
+        return "", ""
     head = os.path.basename(tokens[0].strip("\"'")).lower()
     if head.endswith(".exe"):
         head = head[:-4]
@@ -382,60 +428,57 @@ def _risk_segment(seg, depth, first=False):
 
     if head in STDIN_EXECUTORS and not rest:
         # 只有出现在管道后面才危险；裸 `sh`/`iex` 开头只是打开 REPL，不改动任何东西
-        return "" if first else "把管道内容直接交给解释器执行"
+        return ("", "") if first else ("把管道内容直接交给解释器执行", head)
     if head in SHELL_WRAPPERS:   # cmd /c、sh -c、powershell -Command 里的内容继续解析
         for i, t in enumerate(rest):
             if t.lower() in ("-c", "/c", "-command"):
-                return _risk(" ".join(rest[i + 1:]).strip().strip("\"'"), depth + 1)
-        return _risk(" ".join(rest), depth + 1) if rest else ""
+                return _risk2(" ".join(rest[i + 1:]).strip().strip("\"'"), depth + 1, base)
+        return _risk2(" ".join(rest), depth + 1, base) if rest else ("", "")
 
     if head in DELETE_CMDS:
-        return _risk_delete(rest)
+        return _risk_delete(rest, base), head
     if (head in SYSTEM_CMDS or head.startswith("mkfs")) and not _read_only(rest):
-        return "改动整台机器的状态（%s）" % head
+        return "改动整台机器的状态（%s）" % head, head
     if head in ("find", "xargs") and any(os.path.basename(t) in DELETE_CMDS
                                            or t == "-delete" for t in rest):
-        return "通过 %s 批量删除文件" % head
+        return "通过 %s 批量删除文件" % head, head
     if head in ("mv", "move", "ren", "rename"):
-        return _risk_move(rest)
+        return _risk_move(rest, base), head
     if head == "git":
-        return _risk_git(rest)
-    return ""
+        return _risk_git(rest), head
+    return "", ""
 
 
-def _cmd_head(cmd):
-    """取第一个命令词，作为「同类授权」的键。"""
-    for seg in re.split(r"\|\||&&|;|\||\n", cmd):
-        seg = seg.strip()
-        if not seg:
-            continue
-        try:
-            tok = shlex.split(seg, posix=(os.name != "nt"))
-        except ValueError:
-            tok = seg.split()
-        if tok:
-            head = os.path.basename(tok[0].strip("\"'")).lower()
-            return head[:-4] if head.endswith(".exe") else head
-    return ""
+def _risk2(cmd, depth=0, base=None):
+    """返回 (高危原因, 触发它的命令词)。
 
-
-def _risk(cmd, depth=0):
-    """静态判断命令是否需要用户批准，返回原因；安全返回 ""。
-
+    命令词用作「同类授权」的键，必须是真正危险的那一段，不能取首段：
+    `cd x && rm y` 若取 `cd`，授权一次 cd 就等于永久放行所有 cd 开头的命令。
     能力边界：只做静态识别，python -c / 编译执行等无法覆盖；
     宁可漏判也不误判（误判会让用户每次都被打断）。
     """
     if depth > 1:
-        return ""
+        return "", ""
+    base = base or _ROOT["path"]
     for m in re.finditer(r"\$\(([^()]*)\)|`([^`]*)`", cmd):   # 命令替换里的内容也要看
-        reason = _risk(m.group(1) or m.group(2) or "", depth + 1)
+        reason, key = _risk2(m.group(1) or m.group(2) or "", depth + 1, base)
         if reason:
-            return reason
+            return reason, key
     for i, seg in enumerate(re.split(r"\|\||&&|;|\||\n", cmd)):
-        reason = _risk_segment(seg.strip(), depth, first=(i == 0)) if seg.strip() else ""
+        seg = seg.strip()
+        if not seg:
+            continue
+        reason, key = _risk_seg(seg, depth, first=(i == 0), base=base)
         if reason:
-            return reason
-    return _risk_redirect(cmd)
+            return reason, key or _head_of(seg)
+        base = _shift_base(seg, base)
+    reason = _risk_redirect(cmd, base)
+    return reason, ("redirect" if reason else "")
+
+
+def _risk(cmd, depth=0):
+    """只需要原因时用它；要同时拿到命令词（做授权键）用 _risk2。"""
+    return _risk2(cmd, depth)[0]
 
 
 # ---------------------------------------------------------------- 工具实现
@@ -522,8 +565,8 @@ def tool_shell(a):
     cmd = _clean(cmd) if isinstance(cmd, str) else cmd
     if not cmd.strip():
         return "错误：command 为空"
-    reason = _risk(cmd)
-    if reason and not _confirm("$ %s\n  高危：%s" % (cmd, reason), _cmd_head(cmd)):
+    reason, key = _risk2(cmd)
+    if reason and not _confirm("$ %s\n  高危：%s" % (cmd, reason), key):
         return "用户拒绝了该命令，未执行。请换一种方式或询问用户。"
     try:
         timeout = min(max(float(a.get("timeout", 120)), 1.0), 3600.0)
@@ -744,7 +787,7 @@ def tool_read(a):
 
 
 def tool_write(a):
-    path, err = _resolve(a.get("path", ""))
+    path, err = _resolve(a.get("path", ""), write=True)
     if err:
         return err
     content = a.get("content", "")
@@ -777,7 +820,7 @@ def tool_edit(a):
     比 write_file 重写整篇便宜得多，也不会误伤文件其它部分；
     唯一性检查是安全底线：匹配到多处就报错让模型补上下文，绝不猜。
     """
-    path, err = _resolve(a.get("path", ""))
+    path, err = _resolve(a.get("path", ""), write=True)
     if err:
         return err
     old, new = a.get("old_string"), a.get("new_string")
@@ -1004,7 +1047,6 @@ def chat(messages, cfg):
         raise ApiError(str(data["error"])[:600])
     if not data.get("choices"):
         raise ApiError("响应无 choices：" + raw[:300])
-    msg = (data["choices"][0] or {}).get("message") or {}
     return data
 
 
@@ -1467,8 +1509,6 @@ def _rollback(messages):
         messages.pop()
 
 
-# ---------------------------------------------------------------- 入口
-
 # ---------------------------------------------------------------- 长期记忆与技能
 
 MAX_MEMORY_CHARS = 16000   # 单个记忆文件注入的上限，超出截断
@@ -1560,7 +1600,10 @@ def build_system(workdir, base):
     return "\n\n".join(parts), notes
 
 
+# ---------------------------------------------------------------- 入口
+
 def load_config(args):
+    """优先级：命令行参数 > 环境变量 > pagent.local.py > 文件顶部 DEFAULT_* 常量。"""
     """优先级：命令行参数 > 环境变量 > pagent.local.py > 文件顶部 DEFAULT_* 常量。"""
     local = _local_cfg()
     key_env, model_env = _env("PAGENT_API_KEY"), _env("PAGENT_MODEL")
@@ -1668,6 +1711,9 @@ def main(argv=None):
 
     cfg = load_config(args)
     _ROOT.update(path=cfg["workdir"], jail=cfg["jail"])
+    # 用户级技能目录在 ~/.agents/skills，不在工作目录里；只读例外，写入仍被拦
+    skills_dir = os.path.join(os.path.expanduser("~"), ".agents", "skills")
+    _ROOT["extra"] = {os.path.realpath(skills_dir)} if os.path.isdir(skills_dir) else set()
     try:
         os.chdir(cfg["workdir"])
     except OSError as e:

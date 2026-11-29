@@ -39,8 +39,8 @@ python -c "import pagent; print(pagent._risk('rm -rf /tmp/x'))"   # -> '高危�
 | 默认配置 | `DEFAULT_*`、`VERSION`、`MAX_ROUNDS`、`CHUNK`、`RETRY_*` | 所有可调常量的单一来源，每个都注明对应环境变量 |
 | 配置读取 | `_env()`、`_local_cfg()`、`load_config()` | 四层优先级合并成 `cfg` 字典 |
 | token 与上下文 | `_chars()`、`_fixed_chars()`、`_budget()`、`_tok()`、`_status_line()` | 按字符估算 token；`_budget()` 是裁剪阈值，`trim()` 与 `/status` 共用同一个算法；`_status_line()` 只报已用/窗口/百分比 |
-| 沙箱 | `_ROOT`、`_inside()`、`_resolve()` | 四个文件工具的路径围栏；`--allow-outside` 关掉 |
-| 高危命令识别 | `SYSTEM_CMDS`、`DELETE_CMDS`、`READ_ONLY`、`_git()`、`_repo_root()`、`_recoverable()`、`_dirty()`、`_risk_delete()`、`_risk_move()`、`_risk_git()`、`_risk_redirect()`、`_risk_segment()`、`_risk()`、`_cmd_head()`、`_confirm()`、`_GRANTS` | 静态规则，返回「高危原因」或 `""`；删除类靠 `git ls-files`/`git status` 判可撤回性 |
+| 沙箱 | `_ROOT`（`path`/`jail`/`extra`）、`_inside()`、`_resolve(path, write=False)` | 四个文件工具的路径围栏；`extra` 是只读例外目录（`~/.agents/skills`），写入仍受限 |
+| 高危命令识别 | `SYSTEM_CMDS`、`DELETE_CMDS`、`READ_ONLY`、`_git()`、`_repo_root()`、`_recoverable()`、`_dirty()`、`_risk_delete()`、`_risk_move()`、`_risk_git()`、`_risk_redirect()`、`_risk_seg()`、`_risk2()`、`_risk()`、`_shift_base()`、`_head_of()`、`_confirm()`、`_GRANTS` | `_risk2()` 返回 `(原因, 命令词)`；命令词是授权键，必须是**真正触发拦截的那一段**；删除类靠 `git ls-files`/`git status` 判可撤回性，通配符先展开 |
 | 工具实现 | `tool_shell/search/read/write/edit/list` + `_run_tool()` | 全部返回字符串；错误也是字符串，不抛异常 |
 | 工具 schema | `_fn()`、`TOOLS` | 发给服务端的 function schema，`/tools` 和用量统计都读它 |
 | HTTP | `ApiError`、`HINTS`、`_friendly()`、`_retry_after()`、`_backoff()`、`_post()`、`_payload()`、`chat()` | 唯一出口是 `_post()`，重试策略都在这里 |
@@ -118,8 +118,12 @@ user 与最后一次工具往返。
 - `shell` 工具**不受路径沙箱约束**，沙箱只管四个文件工具。
 - 非交互 stdin 模式下 `_confirm()` 一律返回「拒绝」，高危命令会自动不执行——
   管道用法测试时不要指望它执行 `rm`。
-- 删除类判定会真的跑 `git`（`_git()`，8 秒超时）；没 git 或不在仓库时 `_recoverable()`
-  一律返回 False，即删除全部申请。
+- 删除类判定会真的调 `git`（`_git()`，8 秒超时）；没 git 或不在仓库时
+  `_recoverable()` 返回 False，即删除一律申请。
+- 新增高危判定时注意 `_risk2()` 的第二个返回值：**授权键取错段就是安全洞**
+  （`cd x && rm y` 若记成 `cd`，用户授权一次 `cd` 就放行了所有 `cd` 开头的命令）。
+- 要给某个目录开只读例外（技能、模板等），加到 `_ROOT["extra"]`，
+  **不要** 顺手把 `_resolve()` 的 write 分支一起放开。
 - 流式表格是**攒齐整块再打印**（`class _Out`），所以「正文逐字流、表格整块出现」是
   设计行为，不是 bug。
 - 代码块（``` fenced）内的表格**故意不渲染**，原样输出。
