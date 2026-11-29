@@ -37,7 +37,7 @@ python -c "import pagent; print(pagent._risk('rm -rf /tmp/x'))"   # -> '高危�
 | 区段 | 关键符号 | 作用 |
 |---|---|---|
 | 默认配置 | `DEFAULT_*`、`VERSION`、`MAX_ROUNDS`、`CHUNK`、`RETRY_*` | 所有可调常量的单一来源，每个都注明对应环境变量 |
-| 配置读取 | `_env()`、`_local_cfg()`、`load_config()` | 四层优先级合并成 `cfg` 字典，含 `sources` 溯源 |
+| 配置读取 | `_env()`、`_local_cfg()`、`load_config()` | 四层优先级合并成 `cfg` 字典 |
 | token 与用量 | `_chars()`、`_fixed_chars()`、`_budget()`、`_usage()`、`_tok()`、`_usage_line()` | 按字符估算 token；`_budget()` 是裁剪阈值，`trim()` 与 `/status` 共用同一个算法 |
 | 沙箱 | `_ROOT`、`_inside()`、`_resolve()` | 四个文件工具的路径围栏；`--allow-outside` 关掉 |
 | 高危命令识别 | `SYSTEM_CMDS`、`DELETE_CMDS`、`READ_ONLY`、`_git()`、`_repo_root()`、`_recoverable()`、`_dirty()`、`_risk_delete()`、`_risk_move()`、`_risk_git()`、`_risk_redirect()`、`_risk_segment()`、`_risk()`、`_cmd_head()`、`_confirm()`、`_GRANTS` | 静态规则，返回「高危原因」或 `""`；删除类靠 `git ls-files`/`git status` 判可撤回性 |

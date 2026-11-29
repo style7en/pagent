@@ -1519,29 +1519,18 @@ def load_config(args):
         "retries_429": retries_429,
         "stream": args.stream,
         "tools": not args.no_tools,
-        # 仅用于 status 提示：每项配置最终来自哪一层
-        "sources": {
-            "key": "env" if key_env else ("local" if local.get("API_KEY") else "default"),
-            "model": "cli" if args.model else (
-                "env" if model_env else ("local" if local.get("MODEL") else "default")),
-            "base_url": "cli" if args.base_url else (
-                "env" if base_env else ("local" if local.get("BASE_URL") else "default")),
-        },
     }
 
 
 def status(cfg, messages=None):
     key = cfg["api_key"]
     masked = key[:4] + "…" + key[-4:] if len(key) > 12 else "****"
-    src = cfg["sources"]
-    mark = lambda k: {"cli": "（命令行）", "env": "", "local": "（本地文件）",
-                      "default": "（代码默认值）"}[src[k]]
     return "\n".join([
         "pagent %s" % VERSION,
         "工作目录 : %s" % cfg["workdir"],
-        "Provider : %s%s" % (cfg["base_url"], mark("base_url")),
-        "模型     : %s%s" % (cfg["model"], mark("model")),
-        "鉴权     : Bearer %s%s" % (masked, mark("key")),
+        "Provider : %s" % cfg["base_url"],
+        "模型     : %s" % cfg["model"],
+        "鉴权     : Bearer %s" % masked,
         _ctx_line(cfg),
         "轮次     : 最多 %d 轮工具往返，同一调用连续 %d 次即停" % (
             cfg["max_rounds"], cfg["repeat_limit"]),
