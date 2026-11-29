@@ -1484,7 +1484,7 @@ def status(cfg, messages=None):
     return "\n".join([
         "pagent %s" % VERSION,
         "工作目录 : %s" % cfg["workdir"],
-        "Provider : %s" % cfg["base_url"],
+        "服务地址 : %s" % cfg["base_url"],
         "模型     : %s" % cfg["model"],
         "工具     : %s" % ("、".join(t["function"]["name"] for t in TOOLS)
                           if cfg["tools"] else "已禁用"),
