@@ -41,7 +41,7 @@ DEFAULT_API_KEY = ""  # 对应 PAGENT_API_KEY
 DEFAULT_MODEL = ""  # 对应 PAGENT_MODEL
 # ================================================================
 
-VERSION = "0.0.17"
+VERSION = "0.0.18"
 MAX_ROUNDS = 256         # 单轮工具往返上限（PAGENT_MAX_ROUNDS / --max-rounds 可覆盖）
 REPEAT_LIMIT = 3         # 同一工具调用连续重复几次判定为卡住（PAGENT_REPEAT_LIMIT）
 OUT_LIMIT = 60000        # 单条工具结果最大字符数
@@ -342,7 +342,7 @@ def _risk_move(rest, base=None):
         return ""
     dest = args[-1]
     base = base or _ROOT["path"]
-    p, err = _resolve(dest if os.path.isabs(dest) else os.path.join(base, dest))
+    p, err = _resolve(dest if os.path.isabs(dest) else os.path.join(base, dest), write=True)
     if err:
         return "移动目标在工作目录之外（%s）" % dest
     if os.path.exists(p):
@@ -503,6 +503,8 @@ def _confirm(question, key=""):
     try:
         ans = input("  允许执行? [y/N/a=本会话同类都允许] ").strip().lower()
     except EOFError:
+        if key:
+            _GRANTS["asked"][key] = False   # 与非交互分支一致，避免同一命令反复询问
         return False
     ok = ans in ("y", "yes")
     if ans in ("a", "always"):
@@ -1006,6 +1008,8 @@ def _post(payload, cfg):
             detail = ""
             with suppress(Exception):
                 detail = e.read().decode("utf-8", "replace")
+            with suppress(Exception):
+                e.close()
             last = _friendly(e.code, detail)
             if e.code == 429:   # 限流通常等一会儿就好，给更多次机会
                 limit = max(limit, cfg["retries_429"])
@@ -1428,9 +1432,6 @@ def _text(msg):
     if isinstance(c, list):
         return _strip_im(_clean("".join(p.get("text", "") for p in c if isinstance(p, dict))))
     return ""
-    if isinstance(c, list):
-        return _strip_im(_clean("".join(p.get("text", "") for p in c if isinstance(p, dict))))
-    return ""
 
 
 def _run_tool(call):
@@ -1604,7 +1605,6 @@ def build_system(workdir, base):
 
 def load_config(args):
     """优先级：命令行参数 > 环境变量 > pagent.local.py > 文件顶部 DEFAULT_* 常量。"""
-    """优先级：命令行参数 > 环境变量 > pagent.local.py > 文件顶部 DEFAULT_* 常量。"""
     local = _local_cfg()
     key_env, model_env = _env("PAGENT_API_KEY"), _env("PAGENT_MODEL")
     base_env = _env("PAGENT_BASE_URL")
@@ -1752,7 +1752,7 @@ def main(argv=None):
             sys.stderr.write("stdin 为空\n")
             return 2
         rc = submit(line)
-        return 0 if rc < 0 else rc
+        return 130 if rc < 0 else rc   # 被中断时以 130 退出，不再归零
 
     print(banner)
     print("\n命令: /status 状态  /exit 退出  /reset 清空历史  /tools 工具"

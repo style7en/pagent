@@ -98,6 +98,7 @@ python -c "import pagent; print(pagent._risk('rm -rf /tmp/x'))"   # -> '高危�
 **加一个工具**：写 `tool_xxx(a)`（返回字符串）→ 加进 `TOOL_IMPL` → 用 `_fn()`
 构造 schema 追加到 `TOOLS` → description 里写清用途与「什么时候用它而不是别的工具」→
 更新 README 的工具表与 `/status` 无关（`status()` 自动遍历 `TOOLS`）。
+注意：TOOLS 的 description 与 README 工具表是同一行为契约的两面，改一处必须同步另一处。
 
 **加一个可配置项**：顶部加 `DEFAULT_` 或字面量默认值 → 在 `load_config()` 里按
 「CLI > `PAGENT_*` > local > 默认」的顺序取值塞进 `cfg` → README 补环境变量行。
