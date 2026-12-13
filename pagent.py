@@ -13,6 +13,7 @@ PAGENT_RETRIES(3)、PAGENT_RETRIES_429(比 PAGENT_RETRIES 多 5 次)。
 """
 
 import argparse
+import base64
 import fnmatch
 import glob
 import http.client
@@ -26,6 +27,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import unicodedata
 import urllib.error
@@ -41,7 +43,7 @@ DEFAULT_API_KEY = ""  # 对应 PAGENT_API_KEY
 DEFAULT_MODEL = ""  # 对应 PAGENT_MODEL
 # ================================================================
 
-VERSION = "0.0.18"
+VERSION = "0.0.19"
 MAX_ROUNDS = 256         # 单轮工具往返上限（PAGENT_MAX_ROUNDS / --max-rounds 可覆盖）
 REPEAT_LIMIT = 3         # 同一工具调用连续重复几次判定为卡住（PAGENT_REPEAT_LIMIT）
 OUT_LIMIT = 60000        # 单条工具结果最大字符数
@@ -50,6 +52,11 @@ KEEP_TOOL_CHARS_MIN = 400  # 压缩下限，保证工具结果仍有可用信息
 CHARS_PER_TOKEN = 3      # 1 token ≈ 3 字符（中英混合，偏保守）
 CHUNK = 32768            # read_file 单次最多读多少字节（PAGENT_READ_CHUNK 可覆盖）
 QUIT_AT = 3              # 连按几次 Ctrl+C 才退出（QUIT_AT）
+DEFAULT_MAX_IMAGE_BYTES = 4 * 1024 * 1024  # 单张图片字节上限（PAGENT_MAX_IMAGE_BYTES）
+MAX_IMAGE_TOTAL_BYTES = 8 * 1024 * 1024  # 单条消息图片总字节上限（固定值，无环境变量）
+IMAGE_COST_TOKENS = 1600   # 一张图在上下文预算里折算的 token 数，不按 base64 实际长度算
+MAX_IMAGES_PER_MSG = 4     # 单条消息最多附几张图，超出的忽略
+IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")  # 允许的图片扩展名
 
 # 重试退避（指数 + 抖动）：1, 2, 4, 8, 16, 32, 60... 秒
 RETRY_BASE = 1.0         # 首次退避基准秒数
@@ -70,6 +77,7 @@ DEFAULT_SYSTEM = (
     "匹配不到或不唯一就重新读更长的上下文再试。新建或整篇重写才用 write_file，"
     "长内容不要用 shell 拼接。"
     "文件工具仅限工作目录内，越界会被拒，优先用相对路径。"
+    "用户消息里出现的图片路径已经作为图片附上，直接看内容，不要用 read_file 去读它。"
     "shell 在本机执行（Linux 走 sh -c，Windows 走 cmd /c），命令按平台写。"
     "普通命令（沙箱内改权限、关进程、装包、覆盖文件都在此列）直接执行，不必先征求同意。"
     "只有这几类需要请求批准：写工作目录之外、删未被 git 跟踪的内容、改写远端或本地"
@@ -141,9 +149,28 @@ def _err(e):
     return "错误：%s: %s" % (type(e).__name__, e)
 
 
+def _msg_chars(m):
+    """单条消息的字符数（1 token ≈ 3 字符）。
+
+    图片 part 不按 base64 实际长度算：一张 500KB 的图编码后约 68 万字符，
+    照原样计数会直接把整个历史裁光，所以统一折算成 IMAGE_COST_TOKENS。
+    content 是字符串的消息走原来的 json.dumps，纯文本历史的计数不变。
+    """
+    c = m.get("content")
+    if not isinstance(c, list):
+        return len(json.dumps(m, ensure_ascii=False))
+    n = len(json.dumps({k: v for k, v in m.items() if k != "content"}, ensure_ascii=False))
+    for part in c:
+        if isinstance(part, dict) and part.get("type") == "image_url":
+            n += IMAGE_COST_TOKENS * CHARS_PER_TOKEN
+        else:
+            n += len(json.dumps(part, ensure_ascii=False))
+    return n
+
+
 def _chars(messages):
     """请求体字符数：用来算当前上下文占用（1 token ≈ 3 字符）。"""
-    return sum(len(json.dumps(m, ensure_ascii=False)) for m in messages)
+    return sum(_msg_chars(m) for m in messages)
 
 
 def _clean(s):
@@ -924,6 +951,200 @@ TOOLS = [
 ]
 
 
+# ---------------------------------------------------------------- 图片输入
+# 附件完全由「这条消息文本里出现的图片路径」决定，没有会话级的待处理状态：
+# /img 与 /clip 只负责把路径写进输入行，之后走同一条识别通道。
+
+# 结果必须以图片扩展名结尾，所以路径后面的标点和中文问题不会进结果。
+# 带前缀（盘符 / UNC / ~/ ./ ../ / POSIX 绝对）的路径允许空格与中文目录名；
+# 裸相对文件名不允许空格，且前面不能是路径或单词字符，URL 的 path 段才不会误伤。
+_IMG_ALT = "|".join(e[1:] for e in IMAGE_EXTS)
+_IMG_TAIL = r"\.(?:%s)(?![A-Za-z0-9])" % _IMG_ALT
+_IMG_BODY = r"[^\x00-\x1f<>|\"'`,;:。，、]*?"
+_IMG_BARE = r"[^\s\x00-\x1f<>|\"'`,;:。，、]*"
+_IMG_PATH = re.compile(
+    r"(?:[A-Za-z]:[\\/]|\\\\|~[\\/]|(?<![A-Za-z0-9_~/\\.:-])/|\.{1,2}[\\/])"
+    + _IMG_BODY + _IMG_TAIL
+    + r"|(?<![A-Za-z0-9_~/\\.])" + _IMG_BARE + _IMG_TAIL, re.IGNORECASE)
+
+# 剪贴板取图：先取位图（截图）存成 PNG，再退到「在资源管理器里复制的图片文件」。
+# 目标路径走环境变量传进去，免得路径里的空格和中文在命令行上被拆坏。
+_CLIP_PS = (
+    "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+    "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; "
+    "$p = $env:PAGENT_CLIP_PATH; "
+    "$img = [System.Windows.Forms.Clipboard]::GetImage(); "
+    "if ($img) { $img.Save($p, [System.Drawing.Imaging.ImageFormat]::Png); $img.Dispose(); "
+    "Write-Output 'PAGENT_CLIP_SAVED'; exit 0 } "
+    "foreach ($f in [System.Windows.Forms.Clipboard]::GetFileDropList()) { "
+    "if ((Test-Path -LiteralPath $f -PathType Leaf) -and ($f -match '\\.(" + _IMG_ALT + ")$')) { "
+    "Write-Output ('PAGENT_CLIP_FILE ' + $f); exit 0 } } "
+    "Write-Output 'PAGENT_CLIP_EMPTY'")
+
+
+def _mime(raw):
+    """按魔数判断图片类型，不信任扩展名：改名的文本文件不该被当成 PNG 发出去。"""
+    if raw[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if raw[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if raw[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    if raw[:2] == b"BM":
+        return "image/bmp"
+    return None
+
+
+def _find_image_paths(text):
+    """从整行文本里抽出图片路径候选，去重保序。"""
+    out = []
+    for m in _IMG_PATH.finditer(text or ""):
+        p = m.group(0)
+        if "://" in p or p.startswith("//"):   # URL 不是本地文件
+            continue
+        if p not in out:
+            out.append(p)
+    return out
+
+
+def _image_parts(text, cfg):
+    """把文本里出现的图片转成多模态 part，返回 (parts, 给人看的中文说明)。
+
+    路径必须真实存在才算数：正文里顺带提到 xxx.png 这种不该产生噪音，
+    所以「文件不存在」静默跳过，而越界 / 超限 / 魔数不符是用户明确给了路径，
+    要说明为什么没附上。上下文里图片按固定 token 折算（见 _msg_chars），
+    请求体尺寸由 MAX_IMAGE_TOTAL_BYTES 兜底：4 张顶格图能把 body 撑到 20MB，
+    而固定折算让 trim 完全不会触发，服务端只会回 413 或干脆断连。
+    """
+    parts, notes = [], []
+    cands = _find_image_paths(text)
+    if len(cands) > MAX_IMAGES_PER_MSG:
+        notes.append("一条消息最多附 %d 张图片，已忽略后面 %d 个"
+                     % (MAX_IMAGES_PER_MSG, len(cands) - MAX_IMAGES_PER_MSG))
+        cands = cands[:MAX_IMAGES_PER_MSG]
+    seen, total = set(), 0
+    for idx, raw_path in enumerate(cands):
+        raw_path = os.path.expanduser(raw_path)
+        if not os.path.isfile(raw_path):
+            continue   # 只是正文里提到的文件名，不存在就不打扰（也不报越界）
+        path, err = _resolve(raw_path)
+        if err:
+            notes.append("已忽略越出工作目录的图片：%s" % raw_path)
+            continue
+        if path in seen:
+            continue   # ./a.png 和 a.png 是同一张，别把 base64 附两遍
+        seen.add(path)
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            continue   # 刚被删掉
+        if size > cfg["max_image"]:
+            notes.append("图片 %s 大小 %d KB 超过上限 %d KB，pagent 不自动缩放，请压缩后重试"
+                         % (os.path.basename(path), size // 1024, cfg["max_image"] // 1024))
+            continue
+        if total + size > MAX_IMAGE_TOTAL_BYTES:
+            notes.append("图片总大小超过上限 %.1f MB，后续 %d 张未附加"
+                         % (MAX_IMAGE_TOTAL_BYTES / 1048576.0, len(cands) - idx))
+            break
+        total += size
+        try:
+            with open(path, "rb") as f:
+                raw = f.read(size)
+        except OSError as e:
+            notes.append("图片 %s 读取失败（%s）" % (os.path.basename(path), e))
+            continue
+        mime = _mime(raw)
+        if not mime:
+            notes.append("%s 不是可识别的图片（支持 PNG/JPEG/GIF/WebP/BMP）"
+                         % os.path.basename(path))
+            continue
+        parts.append({"type": "image_url", "image_url":
+                      {"url": "data:%s;base64,%s" % (mime, base64.b64encode(raw).decode("ascii"))}})
+    return parts, notes
+
+
+def _demote_images(messages):
+    """把历史里的图片 part 换成占位文本，base64 就不跟着后续请求重发了。
+
+    最后一条 user 消息不动（这一轮还要看图）。一条消息里的 N 张图合并成一条占位，
+    重复调用不再追加（幂等）。占位串里不带文件名——路径本来就还留在消息文本里。
+    """
+    last_user = -1
+    for i, m in enumerate(messages):
+        if m.get("role") == "user":
+            last_user = i
+    for i, m in enumerate(messages):
+        if i == last_user:
+            continue
+        content = m.get("content")
+        if not isinstance(content, list):
+            continue
+        imgs = [j for j, p in enumerate(content)
+                if isinstance(p, dict) and p.get("type") == "image_url"]
+        if not imgs:
+            continue
+        for j in reversed(imgs):
+            del content[j]
+        content.insert(imgs[0], {"type": "text", "text": "[图片已在当时提供，当前不再携带]"})
+
+
+def _clip_dir():
+    """剪贴板图片的落盘目录（在工作目录之外，按只读例外放行，见 main）。"""
+    return os.path.join(tempfile.gettempdir(), "pagent-clip")
+
+
+def _clean_clip_dir():
+    """删掉 7 天前的剪贴板临时图：截图里常有敏感内容，不能永远堆在临时目录。
+    不做「用完即删」——用户按 ↑ 重发同一条消息时文件就没了。"""
+    clip_dir = _clip_dir()
+    cutoff = time.time() - 7 * 86400
+    with suppress(OSError):
+        for name in os.listdir(clip_dir):
+            if not name.lower().endswith(".png"):
+                continue
+            path = os.path.join(clip_dir, name)
+            with suppress(OSError):   # 单个文件被占用不影响清理其余的
+                if os.path.getmtime(path) < cutoff:
+                    os.remove(path)
+
+
+def _clipboard_image():
+    """取剪贴板里的图片，返回 (图片路径, 失败提示)。截图落盘成 PNG，
+    复制图片文件时复制一份到同一个目录（原文件多半在沙箱外）。"""
+    if os.name != "nt":
+        return None, "剪贴板截图仅支持 Windows，请用 /img <路径>"
+    clip_dir = _clip_dir()
+    try:
+        os.makedirs(clip_dir, exist_ok=True)
+    except OSError as e:
+        return None, "无法创建剪贴板目录 %s（%s），请用 /img <路径>" % (clip_dir, e)
+    target = os.path.join(clip_dir, "clip-%s.png" % os.urandom(4).hex())
+    env = dict(os.environ)
+    env["PAGENT_CLIP_PATH"] = target
+    try:
+        p = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", _CLIP_PS],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, timeout=20)
+    except Exception as e:   # 没有 PowerShell、超时、.NET 报错都算取图失败
+        return None, "读取剪贴板失败（%s: %s），请用 /img <路径>" % (type(e).__name__, e)
+    out = p.stdout.decode("utf-8", "replace")
+    if "PAGENT_CLIP_SAVED" in out and os.path.isfile(target):
+        return target, None
+    for line in out.splitlines():
+        if not line.startswith("PAGENT_CLIP_FILE "):
+            continue
+        src = line[len("PAGENT_CLIP_FILE "):].strip()
+        if not os.path.isfile(src):
+            break
+        try:
+            shutil.copyfile(src, target)
+        except OSError as e:
+            return None, "复制剪贴板图片失败（%s），请用 /img <路径>" % e
+        return target, None
+    return None, "剪贴板里没有图片（先截图，或用 /img <路径>）"
+
+
 # ---------------------------------------------------------------- HTTP
 
 class ApiError(Exception):
@@ -935,7 +1156,8 @@ HINTS = {
     401: "鉴权失败，检查 PAGENT_API_KEY",
     403: "无权访问（权限、实名认证或区域受限）",
     404: "接口或模型不存在，检查 PAGENT_BASE_URL 与 PAGENT_MODEL",
-    413: "请求体过大，上下文超出服务端上限，调小 PAGENT_CONTEXT_TOKENS",
+    413: "请求体过大，上下文超出服务端上限，调小 PAGENT_CONTEXT_TOKENS；"
+         "本轮若附了图片，减少张数或压缩图片",
     422: "参数校验失败",
     429: "触发限流或配额不足",
 }
@@ -945,10 +1167,17 @@ RETRY_CODES = (408, 409, 425, 429)
 def _friendly(code, detail):
     detail = detail.strip()
     hint, low = HINTS.get(code, ""), detail.lower()
+    # 图片报错各家写法不一：英文只认 image/vision/modal 字样——"does not support" 太泛
+    # （「不支持 tools / function calling」是常见报错，误诊成图片问题会带偏排障），
+    # 中文看「不支持」+「图片/图像/视觉/多模态」
+    img_err = (any(k in low for k in ("image", "vision", "modal"))
+               or ("不支持" in detail and any(z in detail for z in ("图片", "图像", "视觉", "多模态"))))
     if code == 400 and any(k in low for k in ("context_length", "maximum context length", "too long")):
         hint = "上下文超长，调小 PAGENT_CONTEXT_TOKENS 或 /reset"
     elif code == 429 and ("实名" in detail or "real-name" in low or "rpm" in low):
         hint += "（需实名认证才能提高 RPM）"
+    elif code in (400, 422) and img_err:   # 5xx 里的 image 多是上游故障，别误导成模型不支持
+        hint += "（当前模型可能不支持图片输入，去掉图片重试或改用视觉模型）"
     msg = "HTTP %d" % code + (" — " + hint if hint else "")
     return msg + ("\n" + detail[:600] if detail else "")
 
@@ -1659,6 +1888,7 @@ def load_config(args):
         "context": ctx,
         "max_output": max_out,
         "timeout": float(_env("PAGENT_TIMEOUT", 300, int)),
+        "max_image": _env("PAGENT_MAX_IMAGE_BYTES", DEFAULT_MAX_IMAGE_BYTES, int),
         "max_rounds": max_rounds,
         "repeat_limit": max(2, repeat_limit),
         "retries": retries,
@@ -1714,6 +1944,11 @@ def main(argv=None):
     # 用户级技能目录在 ~/.agents/skills，不在工作目录里；只读例外，写入仍被拦
     skills_dir = os.path.join(os.path.expanduser("~"), ".agents", "skills")
     _ROOT["extra"] = {os.path.realpath(skills_dir)} if os.path.isdir(skills_dir) else set()
+    if os.name == "nt":   # /clip 只在 Windows 可用，别在其它系统上白开这个例外
+        # 剪贴板图片落在 <临时目录>/pagent-clip，同样只读放行（写入仍被拦）；
+        # 只开这一个子目录，不把整个临时目录开放出去。目录可能还没建，realpath 照样能算
+        _ROOT["extra"].add(os.path.realpath(_clip_dir()))
+        _clean_clip_dir()   # 截图常含敏感内容，启动时清掉 7 天前的
     try:
         os.chdir(cfg["workdir"])
     except OSError as e:
@@ -1724,7 +1959,14 @@ def main(argv=None):
     messages = [{"role": "system", "content": notice}]
 
     def submit(line):
-        messages.append({"role": "user", "content": line})
+        parts, notes = _image_parts(line, cfg)
+        # 无图时保持纯字符串 content：纯文本那条路一个字都不变
+        content = [{"type": "text", "text": line}] + parts if parts else line
+        messages.append({"role": "user", "content": content})
+        for note in notes:
+            print(_dim(note))
+        if parts:
+            print(_dim("已附 %d 张图" % len(parts)))   # 让「模型说没收到图」能被当场对照出来
         try:
             run_turn(messages, cfg)
         except ApiError as e:
@@ -1737,9 +1979,45 @@ def main(argv=None):
                 print("\n[已中断]")
                 return -1
             return -1 if _ctrl_c(True) else 0
+        finally:
+            # 降级放在 finally：出错或中断提前 return 时也要执行。
+            # 注意 _rollback 回退后那条 user 仍是「最后一条 user」，按设计不动，
+            # 所以失败那轮的 base64 最多在下一次请求里重发一遍，之后就被降级。
+            _demote_images(messages)
         # 每轮结束用浅色补一行状态，跟回答内容区分开
         print(_dim(_status_line(messages, cfg) + "\n"), flush=True)
         return 0
+
+    def slash_img(rest):
+        """先校验 /img 给的图片路径再提交：路径写错、或越出工作目录要当场知道，
+        而不是静默少附图、让模型答非所问。"""
+        paths = _find_image_paths(rest)
+        if not paths:
+            print("用法：/img <图片路径> [问题]\n")
+            return 0
+        missing, outside = [], []
+        for p in paths:
+            p = os.path.expanduser(p)
+            if not os.path.isfile(p):
+                missing.append(p)
+            elif _resolve(p)[0] is None:
+                outside.append(p)
+        if missing:
+            print("图片不存在：%s\n" % "、".join(missing))
+            return 0
+        if outside:
+            print("图片越出工作目录，无法附上：%s（把图拷进工作目录，或用 --allow-outside 放行）\n"
+                  % "、".join(outside))
+            return 0
+        return submit(rest)
+
+    def slash_clip(rest):
+        """剪贴板图片落盘后，把「路径 + 问题」原样交给 submit 走同一条识别通道。"""
+        path, note = _clipboard_image()
+        if not path:
+            print((note or "剪贴板里没有图片，请用 /img <路径>") + "\n")
+            return 0
+        return submit(path if not rest else "%s %s" % (path, rest))
 
     banner = status(cfg, messages)
     if mem_notes:
@@ -1755,8 +2033,8 @@ def main(argv=None):
         return 130 if rc < 0 else rc   # 被中断时以 130 退出，不再归零
 
     print(banner)
-    print("\n命令: /status 状态  /exit 退出  /reset 清空历史  /tools 工具"
-          "（Ctrl+C 连按 %d 次也可退出）\n" % QUIT_AT)
+    print("\n命令: /status 状态  /img <路径> 附图片  /clip 取剪贴板图片  /reset 清空历史"
+          "  /tools 工具  /exit 退出\n（Ctrl+C 连按 %d 次也可退出）\n" % QUIT_AT)
     while True:
         try:
             line = input("> ").strip()
@@ -1783,8 +2061,14 @@ def main(argv=None):
             elif line == "/tools":
                 print(("\n".join("- %s: %s" % (t["function"]["name"], t["function"]["description"])
                                  for t in TOOLS) + "\n") if cfg["tools"] else "工具已禁用\n")
+            elif line == "/img" or line.startswith("/img "):
+                if slash_img(line[4:].strip()) < 0:
+                    return 0
+            elif line == "/clip" or line.startswith("/clip "):
+                if slash_clip(line[5:].strip()) < 0:
+                    return 0
             else:
-                print("可用命令: /status /reset /tools /exit\n")
+                print("可用命令: /status /img /clip /reset /tools /exit\n")
             continue
         if submit(line) < 0:
             return 0
