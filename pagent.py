@@ -42,7 +42,7 @@ DEFAULT_API_KEY = ""  # 对应 PAGENT_API_KEY
 DEFAULT_MODEL = ""  # 对应 PAGENT_MODEL
 # ================================================================
 
-VERSION = "0.0.20"
+VERSION = "0.0.21"
 MAX_ROUNDS = 256         # 单轮工具往返上限（PAGENT_MAX_ROUNDS / --max-rounds 可覆盖）
 REPEAT_LIMIT = 3         # 同一工具调用连续重复几次提醒模型检查（PAGENT_REPEAT_LIMIT）
 ABNORMAL_RETRIES = 2     # 空响应或输出截断最多额外重试几次
@@ -434,8 +434,8 @@ def _recoverable(path):
     code, out = _git(["ls-files", "--", rel], cwd=root) or (1, "")
     if code != 0 or not out.strip():
         return False                        # 未被跟踪，删了找不回
-    code, out = _git(["status", "--porcelain", "--", rel], cwd=root) or (0, "")
-    return not (code == 0 and out.strip())   # 有未提交改动，删了就真丢了
+    code, out = _git(["status", "--porcelain", "--ignored", "--", rel], cwd=root) or (0, "")
+    return not (code == 0 and out.strip())   # 有未提交改动或被忽略的未跟踪文件，删了就真丢了
 
 
 def _dirty():
@@ -462,19 +462,26 @@ def _risk_delete(rest, base=None):
         else:
             hits = [p] if os.path.exists(p) else []
         for h in hits:
-            if os.path.isdir(h) or os.path.exists(h):
-                if not _recoverable(h):
-                    return "删除未被 git 跟踪或有未提交改动的 %s" % t
+            if not os.path.exists(h):
+                continue
+            if _resolve(h, write=True)[1]:
+                return "删除工作目录之外的路径（%s）" % t
+            if not _recoverable(h):
+                return "删除未被 git 跟踪或有未提交改动的 %s" % t
     return ""
 
 
 def _risk_move(rest, base=None):
-    """mv/move/ren：只有目标越界或已存在（会被覆盖）才算高危。"""
+    """mv/move/ren：源或目标越界、或目标已存在（会被覆盖）才算高危。"""
     args = [t for t in rest if not t.startswith("-")]
     if len(args) < 2:
         return ""
-    dest = args[-1]
     base = base or _ROOT["path"]
+    for src in args[:-1]:
+        sp = src if os.path.isabs(src) else os.path.join(base, src)
+        if os.path.exists(sp) and _resolve(sp, write=True)[1]:
+            return "移动源在工作目录之外（%s）" % src
+    dest = args[-1]
     p, err = _resolve(dest if os.path.isabs(dest) else os.path.join(base, dest), write=True)
     if err:
         return "移动目标在工作目录之外（%s）" % dest
@@ -539,7 +546,10 @@ def _risk_redirect(cmd, base=None):
                 end += 1
             target = rest[1:end]
         else:
-            target = re.match(r"[^\s;&|<>()]+", rest).group(0)
+            m = re.match(r"[^\s;&|<>()]+", rest)
+            if not m:
+                continue
+            target = m.group(0)
         if not target or target.lower() in SAFE_REDIRECTS:
             continue
         p = target if os.path.isabs(target) else os.path.join(base, target)
@@ -549,25 +559,25 @@ def _risk_redirect(cmd, base=None):
     return ""
 
 
-def _head_of(seg):
-    """单个片段的命令词（已转小写、去掉 .exe）。"""
+def _tokens(seg):
+    """命令片段分词并去掉 token 外层引号；引号不配平等畸形输入退化为按空白切。"""
     try:
-        tok = shlex.split(seg, posix=(os.name != "nt"))
+        raw = shlex.split(seg, posix=(os.name != "nt"))
     except ValueError:
-        tok = seg.split()
-    if not tok:
-        return ""
-    head = os.path.basename(tok[0].strip("\"'")).lower()
+        raw = seg.split()
+    return [t.strip("\"'") for t in raw]
+
+
+def _cmd_word(word):
+    """命令词：去路径、引号、小写、去掉 .exe。"""
+    head = os.path.basename(word.strip("\"'")).lower()
     return head[:-4] if head.endswith(".exe") else head
 
 
 def _shift_base(seg, base):
     """跟踪 cd：后面的相对路径以新目录为基点，否则 `cd src && rm x.py`
     会拿 cwd 下的 x.py 去判可撤回性，该问的没问。"""
-    try:
-        tok = shlex.split(seg, posix=(os.name != "nt"))
-    except ValueError:
-        tok = seg.split()
+    tok = _tokens(seg)
     if len(tok) < 2 or tok[0].lower() not in ("cd", "chdir", "pushd", "set-location"):
         return base
     target = os.path.expanduser(tok[1].strip("\"'"))
@@ -578,16 +588,10 @@ def _shift_base(seg, base):
 
 def _risk_seg(seg, depth=0, first=False, base=None):
     """解析单个命令片段，返回 (高危原因, 命令词)；安全时 ("", "")。"""
-    try:
-        tokens = shlex.split(seg, posix=(os.name != "nt"))
-    except ValueError:
-        tokens = seg.split()
+    tokens = _tokens(seg)
     if not tokens:
         return "", ""
-    head = os.path.basename(tokens[0].strip("\"'")).lower()
-    if head.endswith(".exe"):
-        head = head[:-4]
-    rest = tokens[1:]
+    head, rest = _cmd_word(tokens[0]), tokens[1:]
 
     if head in STDIN_EXECUTORS and all(t in STDIN_READ_FLAGS for t in rest):
         # 只有出现在管道后面才危险；裸 `sh`/`iex` 开头只是打开 REPL，带脚本名则是执行本地文件
@@ -633,10 +637,12 @@ def _risk2(cmd, depth=0, base=None):
             continue
         reason, key = _risk_seg(seg, depth, first=(i == 0), base=base)
         if reason:
-            return reason, key or _head_of(seg)
+            return reason, key
+        reason = _risk_redirect(seg, base)   # 重定向按该片段执行时的 dir 判
+        if reason:
+            return reason, "redirect"
         base = _shift_base(seg, base)
-    reason = _risk_redirect(cmd, base)
-    return reason, ("redirect" if reason else "")
+    return "", ""
 
 
 def _risk(cmd, depth=0):
@@ -791,10 +797,11 @@ def tool_search(a):
     except (TypeError, ValueError):
         limit = 100
     is_dir = os.path.isdir(root)
+    allowed = [_ROOT["path"]] + list(_ROOT["extra"])
     hits, scanned = [], 0
     for path in _iter_files(root, glob_pat):
         read_path = os.path.realpath(path)
-        if _ROOT["jail"] and not _inside(read_path, _ROOT["path"]):
+        if _ROOT["jail"] and not any(_inside(read_path, r) for r in allowed):
             continue   # 目录内的文件符号链接也不能把搜索带到沙箱外
         scanned += 1
         try:
@@ -914,7 +921,7 @@ def tool_read(a):
             span = _span(path, first, last)
         except OSError as e:
             return _err(e)
-        if span is None:
+        if span is None or (first > 1 and span[0] >= total):
             return "错误：start_line=%d 超出文件行数" % first
         offset, cap = span
         n = chunk if cap is None else min(chunk, cap)
@@ -934,8 +941,9 @@ def tool_read(a):
     except OSError as e:
         return _err(e)
     more, raw = len(raw) > n, raw[:n]
-    if cap is not None and n >= cap:
-        more = False   # 行号区间已整段覆盖，多读的那个探针字节不算"还有内容"
+    done_range = cap is not None and n >= cap   # 行号区间已整段覆盖，多读的探针字节不算还有内容
+    if done_range:
+        more = False
     if offset:   # offset 落在多字节字符中间：跳过残留续字节
         skip = 0
         while skip < min(3, len(raw)) and (raw[skip] & 0xC0) == 0x80:
@@ -947,9 +955,9 @@ def tool_read(a):
         text = _number(text, _count_lines(path, offset) + 1)
     if more:
         text += "\n...[未读完：字节 %d-%d / 共 %d，续读请传 offset=%d]" % (offset, end, total, end)
-    elif end < total:
+    elif not done_range and end < total:
         text += "\n...[已读到字节 %d / 共 %d，后面还有内容，续读请传 offset=%d]" % (end, total, end)
-    elif offset:
+    elif not done_range and offset:
         text += "\n...[已到文件末尾]"
     return _clip(text)
 
@@ -959,8 +967,9 @@ def tool_write(a):
     if err:
         return err
     content = a.get("content", "")
-    if isinstance(content, str):
-        content = _clean(content)   # 模型可能回传孤立代理项，写文件前先修掉
+    if not isinstance(content, str):
+        return "错误：content 必须是字符串"
+    content = _clean(content)   # 模型可能回传孤立代理项，写文件前先修掉
     mode = "append" if a.get("mode") == "append" else "overwrite"
     if mode == "overwrite" and os.path.isfile(path):
         old = 0
@@ -969,7 +978,7 @@ def tool_write(a):
         # 沙箱内的覆盖写入不再逐次申请：这是任务本身的常规动作，
         # 逐次弹框只会让人闭眼按 y。只把变化摘要打出来供事后复核。
         print(_dim("  覆盖 %s（原 %d 字节 → 新 %d 字节）"
-                    % (path, old, len(str(content).encode("utf-8", "replace")))))
+                    % (path, old, len(content.encode("utf-8", "replace")))))
     try:
         parent = os.path.dirname(path)
         if parent and not os.path.isdir(parent):
@@ -1025,8 +1034,8 @@ def tool_edit(a):
         print(_dim("  - " + ln[:160]))
     for ln in new.splitlines()[:4]:
         print(_dim("  + " + ln[:160]))
-    return "已替换 %d 处，%s 现在共 %d 行" % (hits if a.get("replace_all") else 1, path,
-                                             text.count("\n") + (0 if text.endswith("\n") else 1))
+    lines = text.count("\n") + (1 if text and not text.endswith("\n") else 0)
+    return "已替换 %d 处，%s 现在共 %d 行" % (hits if a.get("replace_all") else 1, path, lines)
 
 
 def tool_list(a):
@@ -1159,10 +1168,6 @@ def _image_parts(text, cfg):
     """
     parts, notes = [], []
     cands = _find_image_paths(text)
-    if len(cands) > MAX_IMAGES_PER_MSG:
-        notes.append("一条消息最多附 %d 张图片，已忽略后面 %d 个"
-                     % (MAX_IMAGES_PER_MSG, len(cands) - MAX_IMAGES_PER_MSG))
-        cands = cands[:MAX_IMAGES_PER_MSG]
     seen, total = set(), 0
     for idx, raw_path in enumerate(cands):
         raw_path = os.path.expanduser(raw_path)
@@ -1174,6 +1179,10 @@ def _image_parts(text, cfg):
             continue
         if path in seen:
             continue   # ./a.png 和 a.png 是同一张，别把 base64 附两遍
+        if len(parts) >= MAX_IMAGES_PER_MSG:
+            notes.append("一条消息最多附 %d 张图片，已忽略后面 %d 个路径"
+                         % (MAX_IMAGES_PER_MSG, len(cands) - idx))
+            break
         seen.add(path)
         try:
             size = os.path.getsize(path)
@@ -1785,10 +1794,13 @@ def trim(messages, cfg):
         print("[已压缩 %d 条工具结果以适配上下文预算]" % squeezed)
 
     # 阶段 3：丢弃最旧的完整工具往返块（保留最后一块）
+    is_block = lambda m: m.get("role") == "assistant" and m.get("tool_calls")
     while used > budget:
-        i = find(2, lambda m: m.get("role") == "assistant" and m.get("tool_calls"))
+        i = find(2, is_block)
+        if i >= len(messages):
+            break
         j = find(i + 1, lambda m: m.get("role") != "tool")
-        if i >= len(messages) or j >= len(messages):
+        if find(j, is_block) >= len(messages):   # 只剩最后一块，保留当前任务上下文
             break
         used -= _chars(messages[i:j])
         del messages[i:j]
@@ -2029,7 +2041,7 @@ def load_config(args):
              "例如 https://api.openai.com/v1")
     if not base_url.startswith(("http://", "https://")):
         _die("base_url 必须以 http:// 或 https:// 开头: %s" % base_url)
-    workdir = os.path.abspath(args.workdir or _env("PAGENT_WORKDIR", os.getcwd()))
+    workdir = os.path.abspath(os.path.expanduser(args.workdir or _env("PAGENT_WORKDIR", os.getcwd())))
     if not os.path.isdir(workdir):
         _die("工作目录不存在: %s" % workdir)
     ctx = args.context if args.context is not None else _env("PAGENT_CONTEXT_TOKENS", 262144, int)

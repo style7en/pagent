@@ -8,9 +8,9 @@
 markdown 表格渲染成框线表。
 
 - 版本源：`pagent.py` 里的 `VERSION`（改动行为时同步 bump）
-- 仓库只有三个有效文件：`pagent.py`（全部实现）、`README.md`（唯一的设计文档 +
-  用户文档）、`LICENSE`（MIT）
-- 没有第三方依赖、没有构建步骤、没有测试框架、没有包管理清单（无 `requirements.txt`、
+- 仓库有效文件：`pagent.py`（全部实现）、`README.md`（唯一的设计文档 + 用户文档）、
+  `LICENSE`（MIT），以及 `tests/` 下的标准库 `unittest` 测试
+- 没有第三方依赖、没有构建步骤、没有包管理清单（无 `requirements.txt`、
   `pyproject.toml`），不要自作主张引入
 
 ## 2. 常用命令
@@ -18,6 +18,7 @@ markdown 表格渲染成框线表。
 ```bash
 python pagent.py --version          # 冒烟：能跑起来
 python -m py_compile pagent.py       # 语法检查（唯一可靠的静态校验）
+python -m unittest discover -s tests -v   # 本地单元 + 伪服务端到端测试
 python pagent.py                     # 交互模式（需要 pagent.local.py 或 PAGENT_* 环境变量）
 echo "这个项目是做什么的？" | python pagent.py   # 单次执行，非交互
 ```
@@ -40,7 +41,7 @@ python -c "import pagent; print(pagent._risk('rm -rf /tmp/x'))"   # -> '高危�
 | 配置读取 | `_env()`、`_local_cfg()`、`load_config()` | 四层优先级合并成 `cfg` 字典 |
 | token 与上下文 | `_chars()`、`_fixed_chars()`、`_budget()`、`_tok()`、`_status_line()` | 按字符估算 token；`_budget()` 是裁剪阈值，`trim()` 与 `/status` 共用同一个算法；`_status_line()` 只报已用/窗口/百分比 |
 | 沙箱 | `_ROOT`（`path`/`jail`/`extra`）、`_inside()`、`_resolve(path, write=False)` | 五个文件工具的路径围栏；`extra` 是只读例外目录（`~/.agents/skills`、剪贴板目录），写入仍受限 |
-| 高危命令识别 | `SYSTEM_CMDS`、`DELETE_CMDS`、`READ_ONLY`、`STDIN_EXECUTORS`、`STDIN_READ_FLAGS`、`_git()`、`_repo_root()`、`_recoverable()`、`_dirty()`、`_risk_delete()`、`_risk_move()`、`_risk_git()`、`_outside_quotes()`、`_risk_redirect()`、`_risk_seg()`、`_risk2()`、`_risk()`、`_shift_base()`、`_head_of()`、`_confirm()`、`_GRANTS` | `_risk2()` 返回 `(原因, 命令词)`；命令词是授权键，必须是**真正触发拦截的那一段**；删除类靠 `git ls-files`/`git status` 判可撤回性，通配符先展开；重定向用 `_outside_quotes()` 屏蔽引号内的 `>`，fd 前缀（`2>`）也认，只判写越界 |
+| 高危命令识别 | `SYSTEM_CMDS`、`DELETE_CMDS`、`READ_ONLY`、`STDIN_EXECUTORS`、`STDIN_READ_FLAGS`、`_git()`、`_repo_root()`、`_recoverable()`、`_dirty()`、`_risk_delete()`、`_risk_move()`、`_risk_git()`、`_outside_quotes()`、`_risk_redirect()`、`_tokens()`、`_cmd_word()`、`_risk_seg()`、`_risk2()`、`_risk()`、`_shift_base()`、`_confirm()`、`_GRANTS` | `_risk2()` 返回 `(原因, 命令词)`；命令词是授权键，必须是**真正触发拦截的那一段**；删除类靠 `git ls-files`/`git status --ignored` 判可撤回性，通配符先展开；重定向用 `_outside_quotes()` 屏蔽引号内的 `>`，fd 前缀（`2>`）也认，只判写越界；`mv` 同时检查源与目标 |
 | 工具实现 | `tool_shell/search/read/write/edit/list` + `_run_tool()` | 全部返回字符串；错误也是字符串，不抛异常 |
 | 工具 schema | `_fn()`、`TOOLS` | 发给服务端的 function schema，`/tools` 和用量统计都读它 |
 | HTTP | `ApiError`、`HINTS`、`_friendly()`、`_retry_after()`、`_backoff()`、`_post()`、`_payload()`、`chat()` | 唯一出口是 `_post()`，重试策略都在这里 |

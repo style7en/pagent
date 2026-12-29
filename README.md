@@ -227,8 +227,8 @@ C:\Users\zhangjia\AppData\Local\Temp\pagent-clip\clip-9f2c1a7d.png,这是什么�
 
 | 类别 | 触发条件 |
 |---|---|
-| 越出沙箱的写 | `>` / `>>` 写到工作目录外；`mv` 目标越界或已存在会被覆盖 |
-| 不可逆的删 | 删除**未被 git 跟踪**或有未提交改动的文件（`rm`、`Remove-Item`、`find -delete`）；`git clean -f`、`git reset --hard` |
+| 越出沙箱的写 | `>` / `>>` 写到工作目录外；`mv` 源或目标越界、或目标已存在会被覆盖；删除工作目录之外的路径 |
+| 不可逆的删 | 删除**未被 git 跟踪**（含被 `.gitignore` 忽略的）或有未提交改动的文件（`rm`、`Remove-Item`、`find -delete`）；`git clean -f`、`git reset --hard` |
 | 改写共享历史 | `git push --force` / `--mirror` / `--delete`、`git filter-branch` / `filter-repo`、`git rebase -i` |
 | 执行不可信代码 | 管道把内容喂给裸解释器：`curl ... \| sh`、`curl ... \| python -`、`wget ... \| bash -s` |
 | 改动整台机器 | `shutdown`/`reboot`、`dd`/`mkfs`/`format`/`diskpart`、`sudo`/`runas`、`systemctl`/`service`/`sc`/`reg`/`netsh`/`bcdedit` 的**写**操作 |
@@ -339,6 +339,29 @@ C:\Users\zhangjia\AppData\Local\Temp\pagent-clip\clip-9f2c1a7d.png,这是什么�
 - 使用 `max_tokens` 字段，o1 / gpt-5 系等要求 `max_completion_tokens` 的模型需要自行调整
 - 推理模型的 `reasoning_content` 不参与多轮回传
 - 剪贴板取图（`/clip`）只支持 Windows，其它系统请用 `/img <路径>`
+
+## 测试
+
+测试只用标准库 `unittest`，不引入第三方依赖：
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+- `tests/test_pagent.py`：纯函数、安全判定、工具、上下文裁剪与 HTTP 重试的单元测试。
+- `tests/test_e2e.py`：启动本地伪 OpenAI 服务，用子进程跑完整 CLI（非流式/流式、
+  工具调用、高危命令拒绝、重试与错误码、空输入退出码）。
+- 真实接口冒烟测试默认跳过；配好环境变量后运行：
+
+```bash
+PAGENT_E2E_LIVE=1 \
+PAGENT_E2E_BASE_URL=http://127.0.0.1:8000/v1 \
+PAGENT_E2E_API_KEY=sk-xxxx \
+PAGENT_E2E_MODEL=your-model \
+python -m unittest tests.test_e2e.LiveApiTest -v
+```
+
+（PowerShell 下用 `$env:PAGENT_E2E_LIVE="1"` 等逐项设置；不要把真实密钥写进测试文件。）
 
 ## License
 
