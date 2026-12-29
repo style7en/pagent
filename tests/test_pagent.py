@@ -448,6 +448,7 @@ class TerminalTests(unittest.TestCase):
         self.assertIn("模型输出\n", out.getvalue())
         term.feed("\r")
         self.assertEqual(pagent._INBOX.get_nowait(), "ab")
+        self.assertIn("[执行中] > ab\033[1D\033[1C\n", out.getvalue())
         self.assertTrue(out.getvalue().endswith("[执行中] > "))
         term.feed("<up>")
         term.feed("\r")
@@ -456,6 +457,17 @@ class TerminalTests(unittest.TestCase):
         term.feed("\x15")
         term.feed("\r")
         self.assertTrue(pagent._INBOX.empty())
+
+    def test_idle_submit_keeps_user_line_visible(self):
+        out, err = io.StringIO(), io.StringIO()
+        term = pagent._Terminal(out, err)
+        term.start()
+        for ch in "hello":
+            term.feed(ch)
+        term.feed("\r")
+        self.assertEqual(pagent._INBOX.get_nowait(), "hello")
+        self.assertIn("> hello\n", out.getvalue())
+        self.assertTrue(out.getvalue().endswith("> "))
 
     def test_term_stream_and_interrupt(self):
         out, err = io.StringIO(), io.StringIO()

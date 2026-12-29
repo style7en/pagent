@@ -44,7 +44,7 @@ DEFAULT_API_KEY = ""  # 对应 PAGENT_API_KEY
 DEFAULT_MODEL = ""  # 对应 PAGENT_MODEL
 # ================================================================
 
-VERSION = "0.0.23"
+VERSION = "0.0.24"
 MAX_ROUNDS = 256         # 单轮工具往返上限（PAGENT_MAX_ROUNDS / --max-rounds 可覆盖）
 REPEAT_LIMIT = 3         # 同一工具调用连续重复几次提醒模型检查（PAGENT_REPEAT_LIMIT）
 ABNORMAL_RETRIES = 2     # 空响应或输出截断最多额外重试几次
@@ -2212,13 +2212,21 @@ class _Terminal:
                 return
             if key in ("\r", "\n"):
                 line = "".join(self.buf)
-                self.buf, self.pos = [], 0
                 if line.strip():
+                    if self.shown:
+                        # 把用户输入留在滚动历史里，再在下一行画新提示
+                        left = _w(line[self.pos:])
+                        if left:
+                            self.out.write("\033[%dC" % left)
+                        self.out.write("\n")
+                        self.out.flush()
+                        self.shown = False
                     if not self.history or self.history[-1] != line:
                         self.history.append(line)
                         if len(self.history) > 100:
                             del self.history[0]
                     _INBOX.put(line)
+                self.buf, self.pos = [], 0
                 self.hist_pos = len(self.history)
                 self._render()
                 return
