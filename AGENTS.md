@@ -9,7 +9,8 @@ markdown 表格渲染成框线表。
 
 - 版本源：`pagent.py` 里的 `VERSION`（改动行为时同步 bump）
 - 仓库有效文件：`pagent.py`（全部实现）、`README.md`（唯一的设计文档 + 用户文档）、
-  `LICENSE`（MIT），以及 `tests/` 下的标准库 `unittest` 测试
+  `pagent.local.py.example`（本地配置模板）、`LICENSE`（MIT），以及 `tests/` 下的
+  标准库 `unittest` 测试
 - 没有第三方依赖、没有构建步骤、没有包管理清单（无 `requirements.txt`、
   `pyproject.toml`），不要自作主张引入
 

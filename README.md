@@ -23,12 +23,12 @@
 ## 快速开始
 
 ```bash
-# 1. 配置：在同目录建 pagent.local.py（已在 .gitignore 中，密钥不会进仓库）
-cat > pagent.local.py <<'EOF'
-BASE_URL = "https://api.openai.com/v1"
-API_KEY = "sk-xxxx"
-MODEL = "gpt-4o-mini"
-EOF
+# 1. 配置：复制仓库里的模板为 pagent.local.py 再改（已在 .gitignore 中，密钥不会进仓库）
+cp pagent.local.py.example pagent.local.py
+# 模板内容（Windows 下用 Copy-Item pagent.local.py.example pagent.local.py）：
+# BASE_URL = "https://api.openai.com/v1"
+# API_KEY = "sk-xxxx"
+# MODEL = "gpt-4o-mini"
 
 # 2. 交互模式
 python pagent.py
