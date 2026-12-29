@@ -44,7 +44,7 @@ DEFAULT_API_KEY = ""  # 对应 PAGENT_API_KEY
 DEFAULT_MODEL = ""  # 对应 PAGENT_MODEL
 # ================================================================
 
-VERSION = "0.0.22"
+VERSION = "0.0.23"
 MAX_ROUNDS = 256         # 单轮工具往返上限（PAGENT_MAX_ROUNDS / --max-rounds 可覆盖）
 REPEAT_LIMIT = 3         # 同一工具调用连续重复几次提醒模型检查（PAGENT_REPEAT_LIMIT）
 ABNORMAL_RETRIES = 2     # 空响应或输出截断最多额外重试几次
@@ -96,6 +96,8 @@ _AUTO_YES = False
 _ROOT = {"path": os.getcwd(), "jail": True, "extra": set()}   # extra = 只读的沙箱例外目录
 _CTRL_C = {"n": 0}
 _INBOX = queue.Queue()   # 交互模式后台读 stdin；任务执行中由 run_turn 取出插入会话
+_INTERRUPT = object()    # 原始键盘输入里的 Ctrl+C 事件（主线程收到后按中断处理）
+_TERM = None             # 交互终端的底部输入行（非交互或回退模式保持 None）
 
 
 def _env(name, default=None, kind=str):
@@ -1859,11 +1861,14 @@ def _sig(calls):
 
 def _drain_injected(messages):
     """把任务执行期间用户插入的输入合并成一条 user 消息；返回是否有新消息。"""
-    lines = []
+    lines, interrupted = [], False
     while True:
         try:
             item = _INBOX.get_nowait()
         except queue.Empty:
+            break
+        if item is _INTERRUPT:
+            interrupted = True
             break
         if item is None:   # EOF 留给主循环收尾，不在这里吃掉
             _INBOX.put(None)
@@ -1871,12 +1876,15 @@ def _drain_injected(messages):
         item = item.strip()
         if item:
             lines.append(item)
-    if not lines:
-        return False
-    text = "\n".join(lines)
-    messages.append({"role": "user", "content": text})
-    print(_dim("\n[已插入消息] %s" % text[:200]), flush=True)
-    return True
+    changed = False
+    if lines:
+        text = "\n".join(lines)
+        messages.append({"role": "user", "content": text})
+        print(_dim("\n[已插入消息] %s" % text[:200]), flush=True)
+        changed = True
+    if interrupted:
+        raise KeyboardInterrupt
+    return changed
 
 
 def run_turn(messages, cfg):
@@ -2109,8 +2117,310 @@ def load_config(args):
     }
 
 
-def _start_stdin_reader():
+class _Terminal:
+    """交互终端底部的输入提示行：模型输出写在上面，用户随时可以输入。
+
+    用 ANSI 清行/重画维护底部提示；未换行的输出暂存在当前输出行，等换行后再补画提示行。
+    输入用原始按键读取，支持基本光标移动、退格、历史记录和 Ctrl+C。
+    """
+
+    def __init__(self, out, err):
+        self.out, self.err = out, err
+        self.lock = threading.Lock()
+        self.buf, self.pos = [], 0
+        self.history, self.hist_pos, self.draft = [], 0, ""
+        self.busy = False
+        self.active = False
+        self.shown = False
+        self.pending = ""   # 未换行的输出先攒着，避免把底部输入行挤掉
+
+    def _render(self):
+        if not self.active:
+            return
+        text = "".join(self.buf)
+        prompt = "[执行中] > " if self.busy else "> "
+        if self.shown:
+            self.out.write("\r\033[K")
+        self.out.write(prompt + text)
+        left = _w(text[self.pos:])
+        if left:
+            self.out.write("\033[%dD" % left)
+        self.out.flush()
+        self.shown = True
+
+    def start(self):
+        with self.lock:
+            self.active = True
+            self._render()
+
+    def stop(self):
+        with self.lock:
+            if self.active and self.shown:
+                self.out.write("\r\033[K")
+                self.shown = False
+            if self.pending:
+                self.out.write(self.pending)
+                self.pending = ""
+            if self.active:
+                self.out.write("\n")
+            self.out.flush()
+            self.active = False
+
+    def set_busy(self, busy):
+        with self.lock:
+            self.busy = busy
+            if self.active:
+                self._render()
+
+    def write(self, text, stream=None):
+        stream = stream or self.out
+        if not isinstance(text, str):
+            text = str(text)
+        if not self.active:
+            stream.write(text)
+            return
+        with self.lock:
+            data = self.pending + text
+            idx = data.rfind("\n")
+            if idx < 0:
+                self.pending = data
+                return
+            full, self.pending = data[:idx + 1], data[idx + 1:]
+            if self.shown:
+                self.out.write("\r\033[K")
+                self.shown = False
+            if stream is not self.out:
+                self.out.flush()
+            stream.write(full)
+            if stream is not self.out:
+                stream.flush()
+            self._render()
+
+    def flush(self):
+        with self.lock:
+            self.out.flush()
+            if self.err is not self.out:
+                self.err.flush()
+
+    def feed(self, key):
+        with self.lock:
+            if key == "<interrupt>":
+                _INBOX.put(_INTERRUPT)
+                return
+            if key == "<eof>":
+                _INBOX.put(None)
+                return
+            if key in ("\r", "\n"):
+                line = "".join(self.buf)
+                self.buf, self.pos = [], 0
+                if line.strip():
+                    if not self.history or self.history[-1] != line:
+                        self.history.append(line)
+                        if len(self.history) > 100:
+                            del self.history[0]
+                    _INBOX.put(line)
+                self.hist_pos = len(self.history)
+                self._render()
+                return
+            if key in ("\x7f", "\x08", "<backspace>"):
+                if self.pos > 0:
+                    del self.buf[self.pos - 1]
+                    self.pos -= 1
+            elif key == "<delete>":
+                if self.pos < len(self.buf):
+                    del self.buf[self.pos]
+            elif key == "<left>":
+                if self.pos > 0:
+                    self.pos -= 1
+            elif key == "<right>":
+                if self.pos < len(self.buf):
+                    self.pos += 1
+            elif key in ("<home>", "\x01"):
+                self.pos = 0
+            elif key in ("<end>", "\x05"):
+                self.pos = len(self.buf)
+            elif key == "\x15":
+                self.buf, self.pos = [], 0
+            elif key == "<up>":
+                if self.history and self.hist_pos > 0:
+                    if self.hist_pos == len(self.history):
+                        self.draft = "".join(self.buf)
+                    self.hist_pos -= 1
+                    self.buf = list(self.history[self.hist_pos])
+                    self.pos = len(self.buf)
+            elif key == "<down>":
+                if self.hist_pos < len(self.history):
+                    self.hist_pos += 1
+                    if self.hist_pos == len(self.history):
+                        self.buf = list(self.draft)
+                    else:
+                        self.buf = list(self.history[self.hist_pos])
+                    self.pos = len(self.buf)
+            elif key and not key.startswith("<"):
+                for ch in key:
+                    if ord(ch) >= 32 and ch != "\x7f":
+                        self.buf.insert(self.pos, ch)
+                        self.pos += 1
+            self._render()
+
+
+class _TermStream:
+    """把 sys.stdout/sys.stderr 的写入接到 _Terminal，保证输出不会撞坏底部输入行。"""
+
+    def __init__(self, real, term):
+        self._real, self._term = real, term
+
+    def write(self, s):
+        if not isinstance(s, str):
+            s = str(s)
+        self._term.write(s, self._real)
+        return len(s)
+
+    def flush(self):
+        self._term.flush()
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+def _win_keys():
+    import msvcrt
+    special = {"H": "<up>", "P": "<down>", "K": "<left>", "M": "<right>",
+               "G": "<home>", "O": "<end>", "S": "<delete>"}
+    while True:
+        try:
+            ch = msvcrt.getwch()
+        except KeyboardInterrupt:
+            yield "<interrupt>"
+            continue
+        except Exception:
+            yield "<eof>"
+            return
+        if ch in ("\x00", "\xe0"):
+            try:
+                code = msvcrt.getwch()
+            except Exception:
+                code = ""
+            key = special.get(code)
+            if key:
+                yield key
+            continue
+        if ch == "\r":
+            yield "\r"
+        elif ch in ("\x08", "\x7f"):
+            yield "\x08"
+        elif ch == "\x03":
+            yield "<interrupt>"
+        elif ch in ("\x04", "\x1a"):
+            yield "<eof>"
+        elif ch != "\t":
+            yield ch
+
+
+def _posix_keys():
+    import atexit
+    import codecs
+    import select
+    import termios
+    import tty
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+
+    def restore():
+        with suppress(Exception):
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+    atexit.register(restore)
+    tty.setcbreak(fd)
+    decoder = codecs.getincrementaldecoder(sys.stdin.encoding or "utf-8")("replace")
+    esc_map = {
+        b"[A": "<up>", b"[B": "<down>", b"[C": "<right>", b"[D": "<left>",
+        b"[H": "<home>", b"[F": "<end>", b"OH": "<home>", b"OF": "<end>",
+        b"[1~": "<home>", b"[4~": "<end>", b"[3~": "<delete>",
+    }
+
+    def read_esc():
+        seq = b""
+        while len(seq) < 6:
+            ready, _, _ = select.select([fd], [], [], 0.05)
+            if not ready:
+                break
+            seq += os.read(fd, 1)
+            if seq[-1:] in (b"~",) or seq[-1:].isalpha():
+                break
+        return esc_map.get(seq, "")
+
+    try:
+        while True:
+            try:
+                b = os.read(fd, 1)
+            except KeyboardInterrupt:
+                continue
+            except OSError:
+                yield "<eof>"
+                return
+            if not b:
+                yield "<eof>"
+                return
+            if b == b"\x1b":
+                key = read_esc()
+                if key:
+                    yield key
+            elif b in (b"\r", b"\n"):
+                yield "\r"
+            elif b in (b"\x7f", b"\x08"):
+                yield "\x08"
+            elif b == b"\x03":
+                yield "<interrupt>"
+            elif b == b"\x04":
+                yield "<eof>"
+            elif b == b"\x15":
+                yield "\x15"
+            elif b == b"\x01":
+                yield "\x01"
+            elif b == b"\x05":
+                yield "\x05"
+            elif b[0] >= 32:
+                for ch in decoder.decode(b):
+                    yield ch
+    finally:
+        restore()
+
+
+def _enable_vt():
+    """Windows 控制台开启 ANSI 转义（旧版 cmd 需要；失败时忽略）。"""
+    if os.name != "nt":
+        return
+    with suppress(Exception):
+        import ctypes
+        from ctypes import wintypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetStdHandle.argtypes = [wintypes.DWORD]
+        kernel32.GetStdHandle.restype = wintypes.HANDLE
+        kernel32.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        handle = kernel32.GetStdHandle(-11)
+        mode = wintypes.DWORD()
+        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            kernel32.SetConsoleMode(handle, mode.value | 0x0004)
+
+
+def _start_stdin_reader(term=None):
     """交互模式下由后台线程持续读 stdin，主线程能从队列里取行或接收插入消息。"""
+    if term is not None:
+        def pump_editable():
+            try:
+                keys = _win_keys() if os.name == "nt" else _posix_keys()
+                for key in keys:
+                    if key:
+                        term.feed(key)
+            except Exception:
+                _INBOX.put(None)
+        t = threading.Thread(target=pump_editable, name="pagent-stdin")
+        t.daemon = True
+        t.start()
+        return
+
     def pump():
         while True:
             try:
@@ -2161,13 +2471,15 @@ def main(argv=None):
     p.add_argument("--version", action="version", version="pagent " + VERSION)
     args = p.parse_args(argv)
 
-    global _AUTO_YES
+    global _AUTO_YES, _TERM
     _AUTO_YES = args.yes
     for s in (sys.stdout, sys.stderr):
         with suppress(Exception):
             s.reconfigure(encoding="utf-8", errors="replace")
 
     interactive = sys.stdin.isatty()
+    if interactive and _TTY:
+        _enable_vt()
     if args.stream is None:
         args.stream = interactive and _TTY
 
@@ -2210,7 +2522,9 @@ def main(argv=None):
             print(_dim(note))
         if parts:
             print(_dim("已附 %d 张图" % len(parts)))   # 让「模型说没收到图」能被当场对照出来
-        if interactive:
+        if _TERM is not None:
+            _TERM.set_busy(True)
+        elif interactive:
             print(_dim("（执行中可直接输入消息插入会话，Ctrl+C 中断）"), flush=True)
         try:
             outcome = run_turn(messages, cfg)
@@ -2229,6 +2543,8 @@ def main(argv=None):
             # 注意 _rollback 回退后那条 user 仍是「最后一条 user」，按设计不动，
             # 所以失败那轮的 base64 最多在下一次请求里重发一遍，之后就被降级。
             _demote_images(messages)
+            if _TERM is not None:
+                _TERM.set_busy(False)
         # 每轮结束用浅色补一行状态，跟回答内容区分开
         print(_dim(_status_line(messages, cfg) + "\n"), flush=True)
         return 0 if outcome == "done" else 1
@@ -2278,50 +2594,72 @@ def main(argv=None):
 
     print(banner)
     print("\n命令: /status 状态  /img <路径> 附图片  /clip 取剪贴板图片  /reset 清空历史"
-          "  /tools 工具  /exit 退出\n（Ctrl+C 连按 %d 次也可退出）\n" % QUIT_AT)
-    _start_stdin_reader()
-    while True:
-        try:
-            sys.stdout.write("> ")
-            sys.stdout.flush()
-            line = _INBOX.get()
-        except KeyboardInterrupt:
-            if _ctrl_c(False):
-                return 0
-            continue
-        _CTRL_C["n"] = 0   # 任何一次成功输入都重新计数
-        if line is None:
-            print()
-            return 0
-        line = line.strip()
-        if not line:
-            continue
-        if line.startswith("/"):
-            if line in ("/exit", "/quit", "/q"):
-                return 0
-            elif line == "/reset":
-                messages = [{"role": "system", "content": notice}]
-                _GRANTS["always"].clear()
-                _GRANTS["asked"] = {}
-                context, found, loaded = _context_block(cfg)
-                context_pending = True
-                print("[历史已清空，同类授权一并收回]\n")
-            elif line == "/status":
-                print(status(cfg, messages) + "\n")
-            elif line == "/tools":
-                print(("\n".join("- %s: %s" % (t["function"]["name"], t["function"]["description"])
-                                 for t in TOOLS) + "\n") if cfg["tools"] else "工具已禁用\n")
-            elif line == "/img" or line.startswith("/img "):
-                if slash_img(line[4:].strip()) < 0:
+          "  /tools 工具  /exit 退出\n"
+          "（任务执行中可直接输入消息插入会话；Ctrl+C 连按 %d 次也可退出）\n" % QUIT_AT)
+    orig_out, orig_err = sys.stdout, sys.stderr
+    term = None
+    if interactive and _TTY:
+        term = _Terminal(sys.stdout, sys.stderr)
+        _TERM = term
+        sys.stdout = _TermStream(sys.stdout, term)
+        sys.stderr = _TermStream(sys.stderr, term)
+        term.start()
+        _start_stdin_reader(term)
+    else:
+        _start_stdin_reader()
+    try:
+        while True:
+            try:
+                if term is None:
+                    sys.stdout.write("> ")
+                    sys.stdout.flush()
+                line = _INBOX.get()
+            except KeyboardInterrupt:
+                if _ctrl_c(False):
                     return 0
-            elif line == "/clip" or line.startswith("/clip "):
-                if slash_clip(line[5:].strip()) < 0:
+                continue
+            if line is _INTERRUPT:
+                if _ctrl_c(False):
                     return 0
-            else:
-                print("可用命令: /status /img /clip /reset /tools /exit\n")
-            continue
-        if submit(line) < 0:
-            return 0
+                continue
+            _CTRL_C["n"] = 0   # 任何一次成功输入都重新计数
+            if line is None:
+                print()
+                return 0
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith("/"):
+                if line in ("/exit", "/quit", "/q"):
+                    return 0
+                elif line == "/reset":
+                    messages = [{"role": "system", "content": notice}]
+                    _GRANTS["always"].clear()
+                    _GRANTS["asked"] = {}
+                    context, found, loaded = _context_block(cfg)
+                    context_pending = True
+                    print("[历史已清空，同类授权一并收回]\n")
+                elif line == "/status":
+                    print(status(cfg, messages) + "\n")
+                elif line == "/tools":
+                    print(("\n".join("- %s: %s" % (t["function"]["name"], t["function"]["description"])
+                                     for t in TOOLS) + "\n") if cfg["tools"] else "工具已禁用\n")
+                elif line == "/img" or line.startswith("/img "):
+                    if slash_img(line[4:].strip()) < 0:
+                        return 0
+                elif line == "/clip" or line.startswith("/clip "):
+                    if slash_clip(line[5:].strip()) < 0:
+                        return 0
+                else:
+                    print("可用命令: /status /img /clip /reset /tools /exit\n")
+                continue
+            if submit(line) < 0:
+                return 0
+    finally:
+        if term is not None:
+            term.stop()
+            sys.stdout, sys.stderr = orig_out, orig_err
+            _TERM = None
 
 
 if __name__ == "__main__":

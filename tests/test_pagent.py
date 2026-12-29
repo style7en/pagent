@@ -412,6 +412,72 @@ class ToolTests(BaseCase):
             {"function": {"name": "shell", "arguments": "{bad"}}))
 
 
+class TerminalTests(unittest.TestCase):
+    def setUp(self):
+        _clear_inbox()
+
+    def tearDown(self):
+        _clear_inbox()
+
+    def test_output_above_prompt_and_partial_line(self):
+        out, err = io.StringIO(), io.StringIO()
+        term = pagent._Terminal(out, err)
+        term.start()
+        self.assertTrue(out.getvalue().endswith("> "))
+        term.write("第一行\n", out)
+        self.assertIn("第一行\n", out.getvalue())
+        self.assertTrue(out.getvalue().endswith("> "))
+        term.write("半行", out)
+        self.assertTrue(out.getvalue().endswith("> "))
+        self.assertNotIn("半行", out.getvalue())
+        term.write("续\n", out)
+        self.assertIn("半行续\n", out.getvalue())
+        self.assertTrue(out.getvalue().endswith("> "))
+
+    def test_busy_prompt_editing_submit_and_history(self):
+        out, err = io.StringIO(), io.StringIO()
+        term = pagent._Terminal(out, err)
+        term.start()
+        term.set_busy(True)
+        self.assertTrue(out.getvalue().endswith("[执行中] > "))
+        for key in ("a", "b", "<left>", "x", "<backspace>"):
+            term.feed(key)
+        self.assertTrue(out.getvalue().endswith("[执行中] > ab\033[1D"))
+        term.write("模型输出\n", out)
+        self.assertTrue(out.getvalue().endswith("[执行中] > ab\033[1D"))
+        self.assertIn("模型输出\n", out.getvalue())
+        term.feed("\r")
+        self.assertEqual(pagent._INBOX.get_nowait(), "ab")
+        self.assertTrue(out.getvalue().endswith("[执行中] > "))
+        term.feed("<up>")
+        term.feed("\r")
+        self.assertEqual(pagent._INBOX.get_nowait(), "ab")
+        term.feed("")
+        term.feed("\x15")
+        term.feed("\r")
+        self.assertTrue(pagent._INBOX.empty())
+
+    def test_term_stream_and_interrupt(self):
+        out, err = io.StringIO(), io.StringIO()
+        term = pagent._Terminal(out, err)
+        term.start()
+        stream = pagent._TermStream(out, term)
+        stream.write("hello\n")
+        stream.flush()
+        self.assertIn("hello\n", out.getvalue())
+        self.assertTrue(out.getvalue().endswith("> "))
+        term.feed("<interrupt>")
+        self.assertIs(pagent._INBOX.get_nowait(), pagent._INTERRUPT)
+        _clear_inbox()
+        messages = [{"role": "system", "content": "s"}]
+        pagent._INBOX.put("补充")
+        pagent._INBOX.put(pagent._INTERRUPT)
+        with redirect_stdout(io.StringIO()):
+            with self.assertRaises(KeyboardInterrupt):
+                pagent._drain_injected(messages)
+        self.assertEqual(messages[-1], {"role": "user", "content": "补充"})
+
+
 class ContextAndHttpTests(unittest.TestCase):
     def assert_pairs(self, messages):
         pending = set()
