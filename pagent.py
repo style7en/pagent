@@ -25,6 +25,7 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -33,7 +34,7 @@ import time
 import unicodedata
 import urllib.error
 import urllib.request
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from email.utils import parsedate_to_datetime
 
 # ================================================================ 默认配置
@@ -44,7 +45,7 @@ DEFAULT_API_KEY = ""  # 对应 PAGENT_API_KEY
 DEFAULT_MODEL = ""  # 对应 PAGENT_MODEL
 # ================================================================
 
-VERSION = "0.0.28"
+VERSION = "0.0.29"
 MAX_ROUNDS = 256         # 单轮工具往返上限（PAGENT_MAX_ROUNDS / --max-rounds 可覆盖）
 REPEAT_LIMIT = 3         # 同一工具调用连续重复几次提醒模型检查（PAGENT_REPEAT_LIMIT）
 ABNORMAL_RETRIES = 2     # 空响应或输出截断最多额外重试几次
@@ -96,7 +97,9 @@ _AUTO_YES = False
 _ROOT = {"path": os.getcwd(), "jail": True, "extra": set()}   # extra = 只读的沙箱例外目录
 _CTRL_C = {"n": 0}
 _INBOX = queue.Queue()   # 交互模式后台读 stdin；任务执行中由 run_turn 取出插入会话
-_INTERRUPT = object()    # 原始键盘输入里的 Ctrl+C 事件（主线程收到后按中断处理）
+_CTRL_REQ = {"n": 0}     # 交互输入线程收到的 Ctrl+C 次数（主线程轮询消费）
+_CTRL_LOCK = threading.Lock()   # 保护 _CTRL_REQ 计数在输入线程与主线程间的读写
+_ACTIVE = {"resp": None, "proc": None}   # 当前阻塞中的 HTTP 响应 / 子进程，供 Ctrl+C 取消
 _TERM = None             # 交互终端的底部输入行（非交互或回退模式保持 None）
 
 
@@ -147,6 +150,67 @@ def _ctrl_c(cancelled):
         return True
     print("\n[%s再按 %d 次 Ctrl+C 退出]" % ("已中断，" if cancelled else "", left))
     return False
+
+
+def _take_interrupt():
+    """消费一次来自交互输入线程的 Ctrl+C；主线程在阻塞/轮询点调用。"""
+    with _CTRL_LOCK:
+        if _CTRL_REQ["n"] > 0:
+            _CTRL_REQ["n"] -= 1
+            return True
+    return False
+
+
+def _close_resp(resp):
+    """吞掉收尾异常：中断时底层 raw 已被关闭，resp.close() 可能再抛 ValueError。"""
+    with suppress(Exception):
+        resp.close()
+
+
+@contextmanager
+def _resp_scope(resp):
+    try:
+        yield resp
+    finally:
+        _close_resp(resp)
+
+
+def _abort_resp(resp):
+    """从别的线程打断阻塞中的响应读取：关闭底层 raw 让 readline 立刻抛错。"""
+    fp = getattr(resp, "fp", None)
+    raw = getattr(fp, "raw", None)
+    sock = getattr(raw, "_sock", None)
+    if sock is not None:
+        with suppress(Exception):
+            sock.shutdown(socket.SHUT_RDWR)
+    if raw is not None:
+        with suppress(Exception):
+            raw.close()
+
+
+def _request_interrupt():
+    """输入线程收到 Ctrl+C：记一次并打断当前阻塞的 HTTP 读取或子进程。"""
+    with _CTRL_LOCK:
+        _CTRL_REQ["n"] += 1
+    resp = _ACTIVE.get("resp")
+    if resp is not None:
+        _abort_resp(resp)
+    proc = _ACTIVE.get("proc")
+    if proc is not None:
+        with suppress(Exception):
+            _kill_tree(proc)
+
+
+def _sleep(seconds):
+    """可被 Ctrl+C 打断的 sleep。"""
+    end = time.time() + seconds
+    while True:
+        if _take_interrupt():
+            raise KeyboardInterrupt
+        left = end - time.time()
+        if left <= 0:
+            return
+        time.sleep(min(left, 0.1))
 
 
 def _dim(s):
@@ -732,9 +796,12 @@ def _kill_tree(proc):
 
 def _run_cmd(cmd, timeout):
     """执行命令；返回 (returncode|None, stdout, stderr)，None 表示超时。"""
+    if _take_interrupt():
+        raise KeyboardInterrupt
     proc = subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             start_new_session=True,
                             creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+    _ACTIVE["proc"] = proc
     try:
         out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -746,6 +813,10 @@ def _run_cmd(cmd, timeout):
     except BaseException:      # Ctrl+C 等：先清理子进程树，避免留下孤儿
         _kill_tree(proc)
         raise
+    finally:
+        _ACTIVE["proc"] = None
+    if _take_interrupt():
+        raise KeyboardInterrupt
     return proc.returncode, out, err
 
 
@@ -1402,6 +1473,54 @@ def _net_error(e):
     return "连接中断 — %s: %s" % (type(e).__name__, e)
 
 
+def _open_url(req, timeout):
+    """在后台线程里 urlopen，主线程轮询 Ctrl+C；建连/等首包时也能立即响应。"""
+    box = {"resp": None, "err": None}
+    cancelled = threading.Event()
+    lock = threading.Lock()
+
+    def work():
+        try:
+            resp = urllib.request.urlopen(req, timeout=timeout)
+        except Exception as e:
+            with lock:
+                if not cancelled.is_set():
+                    box["err"] = e
+            return
+        with lock:
+            if cancelled.is_set():
+                to_close = resp
+            else:
+                box["resp"] = resp
+                to_close = None
+        if to_close is not None:
+            with suppress(Exception):
+                to_close.close()
+
+    th = threading.Thread(target=work, name="pagent-http")
+    th.daemon = True
+    th.start()
+    while th.is_alive():
+        if _take_interrupt():
+            with lock:
+                cancelled.set()
+                resp, box["resp"] = box["resp"], None
+            if resp is not None:
+                _close_resp(resp)
+            raise KeyboardInterrupt
+        th.join(0.05)
+    if _take_interrupt():
+        with lock:
+            cancelled.set()
+            resp, box["resp"] = box["resp"], None
+        if resp is not None:
+            _close_resp(resp)
+        raise KeyboardInterrupt
+    if box["err"] is not None:
+        raise box["err"]
+    return box["resp"]
+
+
 def _post(payload, cfg):
     """返回已打开的 response。按错误码决定是否重试，429 用更高的重试上限。"""
     url = cfg["base_url"].rstrip("/") + "/chat/completions"
@@ -1416,7 +1535,7 @@ def _post(payload, cfg):
         req.add_header("Accept", "text/event-stream" if payload["stream"] else "application/json")
         req.add_header("User-Agent", "pagent/" + VERSION)
         try:
-            return urllib.request.urlopen(req, timeout=cfg["timeout"])
+            return _open_url(req, cfg["timeout"])
         except urllib.error.HTTPError as e:
             detail = ""
             with suppress(Exception):
@@ -1439,7 +1558,7 @@ def _post(payload, cfg):
         sys.stderr.write("[第 %d 次失败，%.1f 秒后重试（上限 %d 次）] %s\n"
                          % (attempt, wait, limit, last.split("\n")[0]))
         sys.stderr.flush()
-        time.sleep(wait)
+        _sleep(wait)
 
 
 def _payload(cfg, messages, stream):
@@ -1452,9 +1571,22 @@ def _payload(cfg, messages, stream):
 
 def chat(messages, cfg):
     try:
-        with _post(_payload(cfg, messages, False), cfg) as resp:
-            raw = resp.read().decode("utf-8", "replace")
-    except (OSError, http.client.HTTPException) as e:
+        resp = _post(_payload(cfg, messages, False), cfg)
+        try:
+            _ACTIVE["resp"] = resp
+            try:
+                if _take_interrupt():
+                    raise KeyboardInterrupt
+                raw = resp.read().decode("utf-8", "replace")
+                if _take_interrupt():
+                    raise KeyboardInterrupt
+            finally:
+                _ACTIVE["resp"] = None
+        finally:
+            _close_resp(resp)
+    except (OSError, ValueError, http.client.HTTPException) as e:
+        if _take_interrupt():
+            raise KeyboardInterrupt
         raise ApiError("响应读取中断 — %s: %s" % (type(e).__name__, e))
     try:
         data = json.loads(raw)
@@ -1722,61 +1854,76 @@ def chat_stream(messages, cfg):
     out = _Out()
     finish_reason = None
     try:
-        with _post(_payload(cfg, messages, True), cfg) as resp:
-            for raw in resp:
-                line = raw.decode("utf-8", "replace").strip()
-                if not line.startswith("data:"):
-                    if line and not line.startswith(":"):   # ":" 是 SSE 注释/心跳
-                        junk.append(line)
-                    continue
-                chunk = line[5:].strip()
-                if chunk == "[DONE]":
-                    break
-                try:
-                    obj = json.loads(chunk)
-                except ValueError:
-                    continue
-                if obj.get("error") and not obj.get("choices"):
-                    raise ApiError(str(obj["error"])[:600])
-                for ch in obj.get("choices") or []:
-                    finish_reason = ch.get("finish_reason") or finish_reason
-                    d = ch.get("delta") or {}
-                    pieces = (
-                        ("think", d.get("reasoning_content") or d.get("reasoning")
-                         or d.get("thinking") or ""),
-                        ("text", d.get("content") or ""),
-                    )
-                    for kind, piece in pieces:
-                        if not (isinstance(piece, str) and piece):
-                            continue
-                        if not seen[kind]:
-                            seen[kind] = True
+        with _resp_scope(_post(_payload(cfg, messages, True), cfg)) as resp:
+            _ACTIVE["resp"] = resp
+            try:
+                if _take_interrupt():
+                    raise KeyboardInterrupt
+                for raw in resp:
+                    if _take_interrupt():
+                        raise KeyboardInterrupt
+                    line = raw.decode("utf-8", "replace").strip()
+                    if not line.startswith("data:"):
+                        if line and not line.startswith(":"):   # ":" 是 SSE 注释/心跳
+                            junk.append(line)
+                        continue
+                    chunk = line[5:].strip()
+                    if chunk == "[DONE]":
+                        break
+                    try:
+                        obj = json.loads(chunk)
+                    except ValueError:
+                        continue
+                    if obj.get("error") and not obj.get("choices"):
+                        raise ApiError(str(obj["error"])[:600])
+                    for ch in obj.get("choices") or []:
+                        finish_reason = ch.get("finish_reason") or finish_reason
+                        d = ch.get("delta") or {}
+                        pieces = (
+                            ("think", d.get("reasoning_content") or d.get("reasoning")
+                             or d.get("thinking") or ""),
+                            ("text", d.get("content") or ""),
+                        )
+                        for kind, piece in pieces:
+                            if not (isinstance(piece, str) and piece):
+                                continue
+                            if not seen[kind]:
+                                seen[kind] = True
+                                if kind == "think":
+                                    sys.stdout.write(_dim("\n· 思考: "))
+                                elif seen["think"]:
+                                    sys.stdout.write(("\033[0m" if _TTY else "") + "\n\n")
                             if kind == "think":
-                                sys.stdout.write(_dim("\n· 思考: "))
-                            elif seen["think"]:
-                                sys.stdout.write(("\033[0m" if _TTY else "") + "\n\n")
-                        if kind == "think":
-                            sys.stdout.write(_dim(piece))
-                            sys.stdout.flush()
-                        else:
-                            out.feed(piece)
-                        if kind == "text":
-                            text.append(piece)
-                    for tc in d.get("tool_calls") or []:
-                        slot = calls.setdefault(tc.get("index", 0), {
-                            "id": "", "type": "function",
-                            "function": {"name": "", "arguments": ""}})
-                        slot["id"] = tc.get("id") or slot["id"]
-                        f = tc.get("function") or {}
-                        name = f.get("name") or ""
-                        if name and name != slot["function"]["name"] \
-                                and not slot["function"]["name"].endswith(name):
-                            slot["function"]["name"] += name   # 分片拼接，重发全名时不重复
-                        slot["function"]["arguments"] += f.get("arguments") or ""
-    except (OSError, http.client.HTTPException) as e:
+                                sys.stdout.write(_dim(piece))
+                                sys.stdout.flush()
+                            else:
+                                out.feed(piece)
+                            if kind == "text":
+                                text.append(piece)
+                        for tc in d.get("tool_calls") or []:
+                            slot = calls.setdefault(tc.get("index", 0), {
+                                "id": "", "type": "function",
+                                "function": {"name": "", "arguments": ""}})
+                            slot["id"] = tc.get("id") or slot["id"]
+                            f = tc.get("function") or {}
+                            name = f.get("name") or ""
+                            if name and name != slot["function"]["name"] \
+                                    and not slot["function"]["name"].endswith(name):
+                                slot["function"]["name"] += name   # 分片拼接，重发全名时不重复
+                            slot["function"]["arguments"] += f.get("arguments") or ""
+            finally:
+                _ACTIVE["resp"] = None
+    except KeyboardInterrupt:
         out.close()
+        raise
+    except (OSError, ValueError, http.client.HTTPException) as e:
+        out.close()
+        if _take_interrupt():
+            raise KeyboardInterrupt
         raise ApiError("流式读取中断 — %s: %s（已输出部分内容）" % (type(e).__name__, e))
     out.close()
+    if _take_interrupt():
+        raise KeyboardInterrupt
     if seen["think"] or seen["text"]:
         sys.stdout.write(("\033[0m" if _TTY else "") + "\n\n")
         sys.stdout.flush()
@@ -1925,16 +2072,13 @@ def _sig(calls):
         for c in calls)
 
 
-def _drain_injected(messages):
-    """把任务执行期间用户插入的输入合并成一条 user 消息；返回是否有新消息。"""
-    lines, interrupted = [], False
+def _drain_pending(messages):
+    """把 _INBOX 里已输入的文本合并成一条 user 消息；返回是否有新消息。"""
+    lines = []
     while True:
         try:
             item = _INBOX.get_nowait()
         except queue.Empty:
-            break
-        if item is _INTERRUPT:
-            interrupted = True
             break
         if item is None:   # EOF 留给主循环收尾，不在这里吃掉
             _INBOX.put(None)
@@ -1950,9 +2094,26 @@ def _drain_injected(messages):
             _TERM.consumed(len(lines))
         print(_dim("\n[已插入消息] %s" % text[:200]), flush=True)
         changed = True
-    if interrupted:
+    return changed
+
+
+def _drain_injected(messages):
+    """在模型请求边界合并任务中插入的消息；期间收到 Ctrl+C 则中断任务。"""
+    changed = _drain_pending(messages)
+    if _take_interrupt():
         raise KeyboardInterrupt
     return changed
+
+
+def _wait_inbox():
+    """空闲时等待主循环输入；收到 Ctrl+C 立即抛 KeyboardInterrupt。"""
+    while True:
+        if _take_interrupt():
+            raise KeyboardInterrupt
+        try:
+            return _INBOX.get(timeout=0.1)
+        except queue.Empty:
+            continue
 
 
 def run_turn(messages, cfg):
@@ -2019,6 +2180,8 @@ def run_turn(messages, cfg):
         last = sig
         warn = streak == repeat   # 每段连续重复只提醒一次，正常轮询不会被截断
         for call in calls:
+            if _take_interrupt():   # 同一批多个工具调用之间也要响应 Ctrl+C
+                raise KeyboardInterrupt
             messages.append({"role": "tool", "tool_call_id": call.get("id", ""),
                              "content": _run_tool(call)})
         if warn:
@@ -2335,10 +2498,10 @@ class _Terminal:
                 self.err.flush()
 
     def feed(self, key):
+        if key == "<interrupt>":
+            _request_interrupt()   # 不持 lock：kill 子进程/关 socket 可能耗时
+            return
         with self.lock:
-            if key == "<interrupt>":
-                _INBOX.put(_INTERRUPT)
-                return
             if key == "<eof>":
                 _INBOX.put(None)
                 return
@@ -2618,6 +2781,9 @@ def main(argv=None):
 
     global _AUTO_YES, _TERM
     _AUTO_YES = args.yes
+    _CTRL_REQ["n"] = 0
+    _ACTIVE["resp"] = None
+    _ACTIVE["proc"] = None
     for s in (sys.stdout, sys.stderr):
         with suppress(Exception):
             s.reconfigure(encoding="utf-8", errors="replace")
@@ -2679,6 +2845,10 @@ def main(argv=None):
             return 1
         except (KeyboardInterrupt, BrokenPipeError):
             _rollback(messages)
+            # 中断时把尚未插入的排队输入收进历史，避免回到主循环后当成新任务、
+            # 重置 Ctrl+C 退出计数
+            with suppress(Exception):
+                _drain_pending(messages)
             if not interactive:
                 print("\n[已中断]")
                 return 130
@@ -2758,12 +2928,8 @@ def main(argv=None):
                 if term is None:
                     sys.stdout.write("> ")
                     sys.stdout.flush()
-                line = _INBOX.get()
+                line = _wait_inbox()
             except KeyboardInterrupt:
-                if _ctrl_c(False):
-                    return 0
-                continue
-            if line is _INTERRUPT:
                 if _ctrl_c(False):
                     return 0
                 continue

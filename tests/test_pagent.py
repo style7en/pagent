@@ -1,14 +1,18 @@
 # -*- coding: utf-8 -*-
 """pagent 单元测试：纯函数、工具与安全判定（只用标准库 unittest）。"""
 
+import http.server
 import io
 import json
 import os
 import queue
 import shutil
+import socketserver
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from contextlib import redirect_stdout
 from unittest import mock
@@ -56,7 +60,10 @@ def _clear_inbox():
         try:
             pagent._INBOX.get_nowait()
         except queue.Empty:
-            return
+            break
+    pagent._CTRL_REQ["n"] = 0
+    pagent._ACTIVE["resp"] = None
+    pagent._ACTIVE["proc"] = None
 
 
 class BaseCase(unittest.TestCase):
@@ -556,15 +563,35 @@ class TerminalTests(unittest.TestCase):
         self.assertIn("hello\n", out.getvalue())
         self.assertTrue(out.getvalue().endswith("> "))
         term.feed("<interrupt>")
-        self.assertIs(pagent._INBOX.get_nowait(), pagent._INTERRUPT)
+        self.assertTrue(pagent._take_interrupt())
+        self.assertFalse(pagent._take_interrupt())
         _clear_inbox()
         messages = [{"role": "system", "content": "s"}]
         pagent._INBOX.put("补充")
-        pagent._INBOX.put(pagent._INTERRUPT)
+        pagent._request_interrupt()
         with redirect_stdout(io.StringIO()):
             with self.assertRaises(KeyboardInterrupt):
                 pagent._drain_injected(messages)
         self.assertEqual(messages[-1], {"role": "user", "content": "补充"})
+        self.assertEqual(pagent._INBOX.qsize(), 0)
+        self.assertEqual(pagent._CTRL_REQ["n"], 0)
+
+    def test_wait_inbox_interrupt_is_immediate(self):
+        pagent._INBOX.put("hello")
+        self.assertEqual(pagent._wait_inbox(), "hello")
+        pagent._request_interrupt()
+        with self.assertRaises(KeyboardInterrupt):
+            pagent._wait_inbox()
+        timer = threading.Timer(0.05, pagent._request_interrupt)
+        timer.daemon = True
+        t0 = time.time()
+        timer.start()
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                pagent._wait_inbox()
+        finally:
+            timer.cancel()
+        self.assertLess(time.time() - t0, 1.0)
 
     def test_busy_submit_counts_then_drain_resets_prompt(self):
         out, err = io.StringIO(), io.StringIO()
@@ -799,6 +826,58 @@ class ContextAndHttpTests(unittest.TestCase):
         self.assertIsNone(pagent._INBOX.get_nowait())
         _clear_inbox()
 
+    def test_interrupt_rollback_drains_pending_into_history(self):
+        _clear_inbox()
+        messages = [
+            {"role": "system", "content": "s"},
+            {"role": "user", "content": "原问题"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c1", "type": "function",
+                 "function": {"name": "shell", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "out"},
+        ]
+        pagent._INBOX.put("补充一")
+        pagent._INBOX.put("补充二")
+        pagent._rollback(messages)
+        with redirect_stdout(io.StringIO()):
+            self.assertTrue(pagent._drain_pending(messages))
+        self.assertEqual([m["role"] for m in messages],
+                         ["system", "user", "user"])
+        self.assertEqual(messages[-1]["content"], "补充一\n补充二")
+        self.assertEqual(pagent._INBOX.qsize(), 0)
+        self.assert_pairs(messages)
+
+    def test_interrupt_between_tool_calls_stops_batch(self):
+        _clear_inbox()
+        cfg = _cfg(".")
+        ran = []
+
+        def fake_chat(messages, cfg):
+            return {"choices": [{"message": {
+                "role": "assistant", "content": "",
+                "tool_calls": [
+                    {"id": "c1", "type": "function",
+                     "function": {"name": "shell", "arguments": "{}"}},
+                    {"id": "c2", "type": "function",
+                     "function": {"name": "shell", "arguments": "{}"}},
+                ]}, "finish_reason": "tool_calls"}]}
+
+        def fake_tool(call):
+            ran.append(call["id"])
+            pagent._request_interrupt()
+            return "ok"
+
+        messages = [{"role": "system", "content": "s"},
+                    {"role": "user", "content": "开始"}]
+        with mock.patch.object(pagent, "chat", side_effect=fake_chat), \
+                mock.patch.object(pagent, "_run_tool", side_effect=fake_tool), \
+                redirect_stdout(io.StringIO()):
+            with self.assertRaises(KeyboardInterrupt):
+                pagent.run_turn(messages, cfg)
+        self.assertEqual(ran, ["c1"])
+        self.assertEqual(pagent._CTRL_REQ["n"], 0)
+        _clear_inbox()
+
     def test_stdin_reader_queues_lines_and_eof(self):
         _clear_inbox()
         fake_in = io.StringIO("hello\r\nworld\n")
@@ -823,6 +902,98 @@ class ContextAndHttpTests(unittest.TestCase):
             self.assertGreaterEqual(d, 0.2)
             self.assertLessEqual(d, pagent.RETRY_CAP * (1 + pagent.RETRY_JITTER))
         self.assertGreaterEqual(pagent._backoff(0, 10), 10)
+
+
+class _StallHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        self.rfile.read(n)
+        mode = self.path.rsplit("/", 1)[-1]
+        if mode == "headers":
+            time.sleep(2.0)
+            return
+        self.send_response(200)
+        if mode == "stream":
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n')
+            self.wfile.flush()
+        else:
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "100")
+            self.end_headers()
+            self.wfile.write(b'{"a":')
+            self.wfile.flush()
+        time.sleep(2.0)
+
+
+class _StallServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class InterruptTests(unittest.TestCase):
+    def setUp(self):
+        _clear_inbox()
+        self.httpd = _StallServer(("127.0.0.1", 0), _StallHandler)
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(
+            target=lambda: self.httpd.serve_forever(poll_interval=0.05))
+        self.thread.daemon = True
+        self.thread.start()
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        _clear_inbox()
+
+    def _interrupt_http(self, mode, stream):
+        cfg = _cfg(".", base_url="http://127.0.0.1:%d/%s" % (self.port, mode),
+                   stream=stream, timeout=10, retries=1, retries_429=1)
+        timer = threading.Timer(0.25, pagent._request_interrupt)
+        timer.daemon = True
+        t0 = time.time()
+        timer.start()
+        try:
+            with redirect_stdout(io.StringIO()):
+                with self.assertRaises(KeyboardInterrupt):
+                    if stream:
+                        pagent.chat_stream([{"role": "user", "content": "hi"}], cfg)
+                    else:
+                        pagent.chat([{"role": "user", "content": "hi"}], cfg)
+        finally:
+            timer.cancel()
+        self.assertLess(time.time() - t0, 1.5)
+        self.assertEqual(pagent._CTRL_REQ["n"], 0)
+        self.assertIsNone(pagent._ACTIVE["resp"])
+
+    def test_interrupt_stream_and_body_read(self):
+        self._interrupt_http("stream", True)
+        self._interrupt_http("body", False)
+
+    def test_interrupt_waiting_for_headers(self):
+        self._interrupt_http("headers", False)
+
+    def test_interrupt_kills_running_command(self):
+        timer = threading.Timer(0.3, pagent._request_interrupt)
+        timer.daemon = True
+        cmd = '"%s" -c "import time; time.sleep(20)"' % sys.executable
+        t0 = time.time()
+        timer.start()
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                pagent._run_cmd(cmd, 30)
+        finally:
+            timer.cancel()
+        self.assertLess(time.time() - t0, 5.0)
+        self.assertIsNone(pagent._ACTIVE["proc"])
+        self.assertEqual(pagent._CTRL_REQ["n"], 0)
 
 
 if __name__ == "__main__":
