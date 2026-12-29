@@ -469,6 +469,15 @@ class TerminalTests(unittest.TestCase):
         self.assertTrue(tail.startswith("\033[0m"))
         self.assertTrue(text.endswith("> "))
 
+    def test_dim_style_continues_after_prompt_redraw(self):
+        out, err = io.StringIO(), io.StringIO()
+        term = pagent._Terminal(out, err)
+        term.start()
+        term.write("\033[2mline1\033[0m\033[2m more\nline2\033[0m", out)
+        term.write("\n", out)
+        self.assertIn("\033[2mline2\033[0m\n", out.getvalue())
+        self.assertTrue(out.getvalue().endswith("> "))
+
     def test_idle_submit_keeps_user_line_visible(self):
         out, err = io.StringIO(), io.StringIO()
         term = pagent._Terminal(out, err)

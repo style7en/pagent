@@ -44,7 +44,7 @@ DEFAULT_API_KEY = ""  # 对应 PAGENT_API_KEY
 DEFAULT_MODEL = ""  # 对应 PAGENT_MODEL
 # ================================================================
 
-VERSION = "0.0.25"
+VERSION = "0.0.26"
 MAX_ROUNDS = 256         # 单轮工具往返上限（PAGENT_MAX_ROUNDS / --max-rounds 可覆盖）
 REPEAT_LIMIT = 3         # 同一工具调用连续重复几次提醒模型检查（PAGENT_REPEAT_LIMIT）
 ABNORMAL_RETRIES = 2     # 空响应或输出截断最多额外重试几次
@@ -2118,6 +2118,20 @@ def load_config(args):
 
 
 _ANSI_HEAD = re.compile(r"(?:\x1b\[[0-?]*[ -/]*[@-~])+")
+_ANSI_SGR = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _sgr_state(style, text):
+    """跟踪输出里未闭合的 SGR 样式（pagent 只用到 dim），供跨行续写时恢复。"""
+    for seq in _ANSI_SGR.findall(text):
+        params = [p for p in seq[2:-1].split(";") if p != ""]
+        if not params or "0" in params:
+            style = ""
+        elif "22" in params:
+            style = "" if style == "\033[2m" else style
+        elif "2" in params:
+            style = "\033[2m"
+    return style
 
 
 class _Terminal:
@@ -2136,6 +2150,7 @@ class _Terminal:
         self.active = False
         self.shown = False
         self.pending = ""   # 未换行的输出先攒着，避免把底部输入行挤掉
+        self.style = ""     # 输出行被提示行重置打断时，下一行要恢复的 ANSI 样式
 
     def _render(self):
         if not self.active:
@@ -2162,12 +2177,15 @@ class _Terminal:
                 self.out.write("\r\033[K")
                 self.shown = False
             if self.pending:
+                if self.style:
+                    self.out.write(self.style)
                 self.out.write(self.pending)
                 self.pending = ""
             if self.active:
-                self.out.write("\n")
+                self.out.write("\033[0m\n")
             self.out.flush()
             self.active = False
+            self.style = ""
 
     def set_busy(self, busy):
         with self.lock:
@@ -2199,7 +2217,10 @@ class _Terminal:
                 self.shown = False
             if stream is not self.out:
                 self.out.flush()
+            if self.style:
+                stream.write(self.style)
             stream.write(full)
+            self.style = _sgr_state(self.style, full)
             if stream is not self.out:
                 stream.flush()
             self._render()
