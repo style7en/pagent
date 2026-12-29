@@ -48,7 +48,7 @@ python -c "import pagent; print(pagent._risk('rm -rf /tmp/x'))"   # -> '高危�
 | 表格渲染 | `_cw/_w/_is_row/_cells/_pad/_wrap/_fit/_table_block/_render_tables`、`class _Out` | 全角宽度计算、按终端宽度折行、SSE 逐行攒块 |
 | 模板标记清洗 | `_IM_MARK`、`_MARK_HEADS`、`_hold_partial()`、`_strip_im()` | 去掉 ChatML `<\|…\|>` 与 `</think>`；`_hold_partial` 处理被分片切开的半个标记 |
 | 流式 | `chat_stream()` | 解析 SSE delta，攒 `tool_calls` 分片，思考段暗色打印 |
-| 上下文与轮次 | `trim()`、`run_turn()`、`_sig()`、`_norm_calls()`、`_rollback()` | 主循环；`trim()` 三级压缩策略 |
+| 上下文与轮次 | `trim()`、`run_turn()`、`_sig()`、`_norm_calls()`、`_rollback()`、`_INBOX`、`_drain_injected()`、`_start_stdin_reader()` | 主循环；`trim()` 三级压缩策略；交互模式后台读 stdin，任务执行期间输入在下一轮模型请求前插入为 `user` 消息（保持 assistant/tool 配对） |
 | 长期记忆与技能 | `MAX_MEMORY_CHARS`、`_read_text()`、`_memory_files()`、`_skill_meta()`、`_skills()`、`build_system()` | 启动时拼进 system 消息：长期记忆只读用户级 `~/.agents/AGENTS.md`，项目说明不走这里（由 `_context_block()` 按 `--project-instructions` 授权加载）；skills 只进 `~/.agents/skills/*/SKILL.md` 的 name/description 索引 |
 | 入口 | `status()`、`main()` | argparse、REPL、slash 命令、单次 stdin 模式 |
 

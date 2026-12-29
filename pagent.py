@@ -19,6 +19,7 @@ import json
 import locale
 import os
 import platform
+import queue
 import random
 import re
 import shlex
@@ -27,6 +28,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 import urllib.error
@@ -42,7 +44,7 @@ DEFAULT_API_KEY = ""  # 对应 PAGENT_API_KEY
 DEFAULT_MODEL = ""  # 对应 PAGENT_MODEL
 # ================================================================
 
-VERSION = "0.0.21"
+VERSION = "0.0.22"
 MAX_ROUNDS = 256         # 单轮工具往返上限（PAGENT_MAX_ROUNDS / --max-rounds 可覆盖）
 REPEAT_LIMIT = 3         # 同一工具调用连续重复几次提醒模型检查（PAGENT_REPEAT_LIMIT）
 ABNORMAL_RETRIES = 2     # 空响应或输出截断最多额外重试几次
@@ -93,6 +95,7 @@ _TTY = sys.stdout.isatty()
 _AUTO_YES = False
 _ROOT = {"path": os.getcwd(), "jail": True, "extra": set()}   # extra = 只读的沙箱例外目录
 _CTRL_C = {"n": 0}
+_INBOX = queue.Queue()   # 交互模式后台读 stdin；任务执行中由 run_turn 取出插入会话
 
 
 def _env(name, default=None, kind=str):
@@ -1854,6 +1857,28 @@ def _sig(calls):
         for c in calls)
 
 
+def _drain_injected(messages):
+    """把任务执行期间用户插入的输入合并成一条 user 消息；返回是否有新消息。"""
+    lines = []
+    while True:
+        try:
+            item = _INBOX.get_nowait()
+        except queue.Empty:
+            break
+        if item is None:   # EOF 留给主循环收尾，不在这里吃掉
+            _INBOX.put(None)
+            break
+        item = item.strip()
+        if item:
+            lines.append(item)
+    if not lines:
+        return False
+    text = "\n".join(lines)
+    messages.append({"role": "user", "content": text})
+    print(_dim("\n[已插入消息] %s" % text[:200]), flush=True)
+    return True
+
+
 def run_turn(messages, cfg):
     """执行一轮任务。返回 done 或 limit；异常响应会有限重试。"""
     limit, repeat = cfg["max_rounds"], cfg["repeat_limit"]
@@ -1861,6 +1886,7 @@ def run_turn(messages, cfg):
     _GRANTS["asked"] = {}   # 新的用户请求：同类命令重新问
     empty_retries, truncated_retries = 0, 0
     for _ in range(limit):
+        _drain_injected(messages)
         trim(messages, cfg)
         if cfg["stream"]:
             content, calls, finish_reason = chat_stream(messages, cfg)
@@ -1901,6 +1927,8 @@ def run_turn(messages, cfg):
             entry["tool_calls"] = calls
         messages.append(entry)
         if not calls:
+            if _drain_injected(messages):
+                continue
             return "done"
         sig = _sig(calls)
         streak = streak + 1 if sig == last else 1
@@ -2081,6 +2109,25 @@ def load_config(args):
     }
 
 
+def _start_stdin_reader():
+    """交互模式下由后台线程持续读 stdin，主线程能从队列里取行或接收插入消息。"""
+    def pump():
+        while True:
+            try:
+                line = sys.stdin.readline()
+            except KeyboardInterrupt:
+                continue   # Ctrl+C 归主线程处理，读线程继续等下一条输入
+            except (EOFError, OSError, ValueError):
+                line = ""
+            if not line:
+                _INBOX.put(None)
+                return
+            _INBOX.put(line.rstrip("\r\n"))
+    t = threading.Thread(target=pump, name="pagent-stdin")
+    t.daemon = True
+    t.start()
+
+
 def status(cfg, messages=None):
     return "\n".join([
         "pagent %s" % VERSION,
@@ -2163,6 +2210,8 @@ def main(argv=None):
             print(_dim(note))
         if parts:
             print(_dim("已附 %d 张图" % len(parts)))   # 让「模型说没收到图」能被当场对照出来
+        if interactive:
+            print(_dim("（执行中可直接输入消息插入会话，Ctrl+C 中断）"), flush=True)
         try:
             outcome = run_turn(messages, cfg)
         except ApiError as e:
@@ -2230,17 +2279,21 @@ def main(argv=None):
     print(banner)
     print("\n命令: /status 状态  /img <路径> 附图片  /clip 取剪贴板图片  /reset 清空历史"
           "  /tools 工具  /exit 退出\n（Ctrl+C 连按 %d 次也可退出）\n" % QUIT_AT)
+    _start_stdin_reader()
     while True:
         try:
-            line = input("> ").strip()
-        except EOFError:
-            print()
-            return 0
+            sys.stdout.write("> ")
+            sys.stdout.flush()
+            line = _INBOX.get()
         except KeyboardInterrupt:
             if _ctrl_c(False):
                 return 0
             continue
         _CTRL_C["n"] = 0   # 任何一次成功输入都重新计数
+        if line is None:
+            print()
+            return 0
+        line = line.strip()
         if not line:
             continue
         if line.startswith("/"):

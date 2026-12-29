@@ -4,6 +4,7 @@
 import io
 import json
 import os
+import queue
 import shutil
 import subprocess
 import sys
@@ -50,8 +51,17 @@ def _commit_all(path, msg="init"):
     _git(path, "commit", "--quiet", "-m", msg)
 
 
+def _clear_inbox():
+    while True:
+        try:
+            pagent._INBOX.get_nowait()
+        except queue.Empty:
+            return
+
+
 class BaseCase(unittest.TestCase):
     def setUp(self):
+        _clear_inbox()
         self.tmp = tempfile.mkdtemp(prefix="pagent-test-")
         self._old_cwd = os.getcwd()
         self._old_root = {"path": pagent._ROOT["path"], "jail": pagent._ROOT["jail"],
@@ -63,6 +73,7 @@ class BaseCase(unittest.TestCase):
         os.chdir(self.tmp)
 
     def tearDown(self):
+        _clear_inbox()
         os.chdir(self._old_cwd)
         pagent._ROOT.update(self._old_root)
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -497,7 +508,93 @@ class ContextAndHttpTests(unittest.TestCase):
         self.assertIn("鉴权失败", pagent._friendly(401, "bad key"))
         self.assertIn("不支持图片", pagent._friendly(400, "image input is not supported"))
 
+    def test_inject_message_during_turn(self):
+        _clear_inbox()
+        cfg = _cfg(".")
+        seen = []
+
+        def fake_chat(messages, cfg):
+            seen.append(json.loads(json.dumps(messages, ensure_ascii=False)))
+            if len(seen) == 1:
+                pagent._INBOX.put("中途补充要求")
+                return {"choices": [{"message": {"role": "assistant", "content": "第一步"},
+                                     "finish_reason": "stop"}]}
+            return {"choices": [{"message": {"role": "assistant", "content": "完成"},
+                                 "finish_reason": "stop"}]}
+
+        messages = [{"role": "system", "content": "s"},
+                    {"role": "user", "content": "开始"}]
+        with mock.patch.object(pagent, "chat", side_effect=fake_chat), \
+                redirect_stdout(io.StringIO()) as out:
+            outcome = pagent.run_turn(messages, cfg)
+        self.assertEqual(outcome, "done")
+        self.assertEqual(len(seen), 2)
+        self.assertEqual([m["role"] for m in messages],
+                         ["system", "user", "assistant", "user", "assistant"])
+        self.assertEqual(messages[3]["content"], "中途补充要求")
+        self.assertEqual(seen[1][-1], {"role": "user", "content": "中途补充要求"})
+        self.assertIn("已插入消息", out.getvalue())
+        _clear_inbox()
+
+    def test_inject_during_tool_call_keeps_pairing(self):
+        _clear_inbox()
+        cfg = _cfg(".")
+        seen = []
+
+        def fake_chat(messages, cfg):
+            seen.append(list(messages))
+            if len(seen) == 1:
+                return {"choices": [{"message": {
+                    "role": "assistant", "content": "",
+                    "tool_calls": [{"id": "c1", "type": "function",
+                                    "function": {"name": "shell", "arguments": "{}"}}]},
+                    "finish_reason": "tool_calls"}]}
+            return {"choices": [{"message": {"role": "assistant", "content": "完成"},
+                                 "finish_reason": "stop"}]}
+
+        def fake_tool(call):
+            pagent._INBOX.put("工具执行后补充")
+            return "tool-out"
+
+        messages = [{"role": "system", "content": "s"},
+                    {"role": "user", "content": "开始"}]
+        with mock.patch.object(pagent, "chat", side_effect=fake_chat), \
+                mock.patch.object(pagent, "_run_tool", side_effect=fake_tool), \
+                redirect_stdout(io.StringIO()):
+            outcome = pagent.run_turn(messages, cfg)
+        self.assertEqual(outcome, "done")
+        self.assertEqual([m["role"] for m in messages],
+                         ["system", "user", "assistant", "tool", "user", "assistant"])
+        self.assertEqual(messages[4]["content"], "工具执行后补充")
+        self.assertEqual(seen[1][-1]["content"], "工具执行后补充")
+        _clear_inbox()
+
+    def test_inject_combines_lines_and_keeps_eof(self):
+        _clear_inbox()
+        messages = [{"role": "system", "content": "s"}]
+        pagent._INBOX.put("")
+        pagent._INBOX.put("第一行")
+        pagent._INBOX.put("  ")
+        pagent._INBOX.put("第二行")
+        pagent._INBOX.put(None)
+        with redirect_stdout(io.StringIO()):
+            self.assertTrue(pagent._drain_injected(messages))
+        self.assertEqual(messages[-1], {"role": "user", "content": "第一行\n第二行"})
+        self.assertIsNone(pagent._INBOX.get_nowait())
+        _clear_inbox()
+
+    def test_stdin_reader_queues_lines_and_eof(self):
+        _clear_inbox()
+        fake_in = io.StringIO("hello\r\nworld\n")
+        with mock.patch("sys.stdin", fake_in):
+            pagent._start_stdin_reader()
+            self.assertEqual(pagent._INBOX.get(timeout=2), "hello")
+            self.assertEqual(pagent._INBOX.get(timeout=2), "world")
+            self.assertIsNone(pagent._INBOX.get(timeout=2))
+        _clear_inbox()
+
     def test_retry_after_and_backoff(self):
+        _clear_inbox()
         class E(object):
             def __init__(self, h):
                 self.headers = h
