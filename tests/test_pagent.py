@@ -458,6 +458,17 @@ class TerminalTests(unittest.TestCase):
         term.feed("\r")
         self.assertTrue(pagent._INBOX.empty())
 
+    def test_ansi_reset_after_newline_before_prompt(self):
+        out, err = io.StringIO(), io.StringIO()
+        term = pagent._Terminal(out, err)
+        term.start()
+        term.write("\033[2m思考\n\n\033[0m", out)
+        text = out.getvalue()
+        self.assertIn("\033[2m思考\n\n\033[0m", text)
+        tail = text.split("\033[2m思考\n\n", 1)[1]
+        self.assertTrue(tail.startswith("\033[0m"))
+        self.assertTrue(text.endswith("> "))
+
     def test_idle_submit_keeps_user_line_visible(self):
         out, err = io.StringIO(), io.StringIO()
         term = pagent._Terminal(out, err)

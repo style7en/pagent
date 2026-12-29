@@ -44,7 +44,7 @@ DEFAULT_API_KEY = ""  # 对应 PAGENT_API_KEY
 DEFAULT_MODEL = ""  # 对应 PAGENT_MODEL
 # ================================================================
 
-VERSION = "0.0.24"
+VERSION = "0.0.25"
 MAX_ROUNDS = 256         # 单轮工具往返上限（PAGENT_MAX_ROUNDS / --max-rounds 可覆盖）
 REPEAT_LIMIT = 3         # 同一工具调用连续重复几次提醒模型检查（PAGENT_REPEAT_LIMIT）
 ABNORMAL_RETRIES = 2     # 空响应或输出截断最多额外重试几次
@@ -2117,6 +2117,9 @@ def load_config(args):
     }
 
 
+_ANSI_HEAD = re.compile(r"(?:\x1b\[[0-?]*[ -/]*[@-~])+")
+
+
 class _Terminal:
     """交互终端底部的输入提示行：模型输出写在上面，用户随时可以输入。
 
@@ -2141,7 +2144,7 @@ class _Terminal:
         prompt = "[执行中] > " if self.busy else "> "
         if self.shown:
             self.out.write("\r\033[K")
-        self.out.write(prompt + text)
+        self.out.write("\033[0m" + prompt + text)
         left = _w(text[self.pos:])
         if left:
             self.out.write("\033[%dD" % left)
@@ -2186,6 +2189,11 @@ class _Terminal:
                 self.pending = data
                 return
             full, self.pending = data[:idx + 1], data[idx + 1:]
+            # 换行后的 ANSI 收尾码（如 \033[0m）先随本行写出，避免颜色泄漏到提示行
+            m = _ANSI_HEAD.match(self.pending)
+            if m:
+                full += m.group(0)
+                self.pending = self.pending[m.end():]
             if self.shown:
                 self.out.write("\r\033[K")
                 self.shown = False
