@@ -446,13 +446,19 @@ class TerminalTests(unittest.TestCase):
         term.write("模型输出\n", out)
         self.assertTrue(out.getvalue().endswith("[执行中] > ab\033[1D"))
         self.assertIn("模型输出\n", out.getvalue())
+        before = out.getvalue()
         term.feed("\r")
         self.assertEqual(pagent._INBOX.get_nowait(), "ab")
-        self.assertIn("[执行中] > ab\033[1D\033[1C\n", out.getvalue())
+        self.assertNotIn("[执行中] > ab\033[1D\033[1C\n", out.getvalue())
+        self.assertTrue(out.getvalue().endswith("[执行中·待插入1] > "))
+        self.assertNotEqual(out.getvalue(), before)
+        term.consumed(1)
         self.assertTrue(out.getvalue().endswith("[执行中] > "))
         term.feed("<up>")
         term.feed("\r")
         self.assertEqual(pagent._INBOX.get_nowait(), "ab")
+        self.assertTrue(out.getvalue().endswith("[执行中·待插入1] > "))
+        term.consumed(1)
         term.feed("")
         term.feed("\x15")
         term.feed("\r")
@@ -508,6 +514,26 @@ class TerminalTests(unittest.TestCase):
             with self.assertRaises(KeyboardInterrupt):
                 pagent._drain_injected(messages)
         self.assertEqual(messages[-1], {"role": "user", "content": "补充"})
+
+    def test_busy_submit_counts_then_drain_resets_prompt(self):
+        out, err = io.StringIO(), io.StringIO()
+        term = pagent._Terminal(out, err)
+        term.start()
+        term.set_busy(True)
+        pagent._TERM = term
+        try:
+            for ch in "第一条":
+                term.feed(ch)
+            term.feed("\r")
+            self.assertTrue(out.getvalue().endswith("[执行中·待插入1] > "))
+            self.assertNotIn("第一条\n[执行中", out.getvalue())
+            messages = [{"role": "system", "content": "s"}]
+            with redirect_stdout(io.StringIO()):
+                self.assertTrue(pagent._drain_injected(messages))
+            self.assertEqual(messages[-1], {"role": "user", "content": "第一条"})
+            self.assertTrue(out.getvalue().endswith("[执行中] > "))
+        finally:
+            pagent._TERM = None
 
 
 class ContextAndHttpTests(unittest.TestCase):

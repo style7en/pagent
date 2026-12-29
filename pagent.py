@@ -44,7 +44,7 @@ DEFAULT_API_KEY = ""  # 对应 PAGENT_API_KEY
 DEFAULT_MODEL = ""  # 对应 PAGENT_MODEL
 # ================================================================
 
-VERSION = "0.0.26"
+VERSION = "0.0.27"
 MAX_ROUNDS = 256         # 单轮工具往返上限（PAGENT_MAX_ROUNDS / --max-rounds 可覆盖）
 REPEAT_LIMIT = 3         # 同一工具调用连续重复几次提醒模型检查（PAGENT_REPEAT_LIMIT）
 ABNORMAL_RETRIES = 2     # 空响应或输出截断最多额外重试几次
@@ -1880,6 +1880,8 @@ def _drain_injected(messages):
     if lines:
         text = "\n".join(lines)
         messages.append({"role": "user", "content": text})
+        if _TERM is not None:
+            _TERM.consumed(len(lines))
         print(_dim("\n[已插入消息] %s" % text[:200]), flush=True)
         changed = True
     if interrupted:
@@ -2151,12 +2153,18 @@ class _Terminal:
         self.shown = False
         self.pending = ""   # 未换行的输出先攒着，避免把底部输入行挤掉
         self.style = ""     # 输出行被提示行重置打断时，下一行要恢复的 ANSI 样式
+        self.queued = 0     # 任务执行期间已回车、等待插入的消息条数
+
+    def _prompt(self):
+        if not self.busy:
+            return "> "
+        return ("[执行中·待插入%d] > " % self.queued) if self.queued else "[执行中] > "
 
     def _render(self):
         if not self.active:
             return
         text = "".join(self.buf)
-        prompt = "[执行中] > " if self.busy else "> "
+        prompt = self._prompt()
         if self.shown:
             self.out.write("\r\033[K")
         self.out.write("\033[0m" + prompt + text)
@@ -2190,6 +2198,15 @@ class _Terminal:
     def set_busy(self, busy):
         with self.lock:
             self.busy = busy
+            if not busy:
+                self.queued = 0
+            if self.active:
+                self._render()
+
+    def consumed(self, n):
+        """_drain_injected 取走 n 条排队消息后更新提示行计数。"""
+        with self.lock:
+            self.queued = max(0, self.queued - n)
             if self.active:
                 self._render()
 
@@ -2242,19 +2259,24 @@ class _Terminal:
             if key in ("\r", "\n"):
                 line = "".join(self.buf)
                 if line.strip():
-                    if self.shown:
-                        # 把用户输入留在滚动历史里，再在下一行画新提示
-                        left = _w(line[self.pos:])
-                        if left:
-                            self.out.write("\033[%dC" % left)
-                        self.out.write("\n")
-                        self.out.flush()
-                        self.shown = False
                     if not self.history or self.history[-1] != line:
                         self.history.append(line)
                         if len(self.history) > 100:
                             del self.history[0]
-                    _INBOX.put(line)
+                    if self.busy:
+                        # 任务执行中：输入收起进待插入队列，不留在流式输出中间
+                        _INBOX.put(line)
+                        self.queued += 1
+                    else:
+                        if self.shown:
+                            # 空闲提交：输入行留在滚动历史里，再在下一行画新提示
+                            left = _w(line[self.pos:])
+                            if left:
+                                self.out.write("\033[%dC" % left)
+                            self.out.write("\n")
+                            self.out.flush()
+                            self.shown = False
+                        _INBOX.put(line)
                 self.buf, self.pos = [], 0
                 self.hist_pos = len(self.history)
                 self._render()
