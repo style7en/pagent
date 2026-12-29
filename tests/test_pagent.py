@@ -193,6 +193,16 @@ class RiskTests(BaseCase):
         reason, key = pagent._risk2("cd sub && systemctl restart nginx")
         self.assertIn("整台机器", reason)
         self.assertEqual(key, "systemctl")
+        encoded = __import__("base64").b64encode(
+            "shutdown -h now".encode("utf-16-le")).decode("ascii")
+        reason, key = pagent._risk2("powershell -EncodedCommand " + encoded)
+        self.assertIn("整台机器", reason)
+        self.assertEqual(key, "shutdown")
+        safe_encoded = __import__("base64").b64encode(
+            "echo ok".encode("utf-16-le")).decode("ascii")
+        self.assertEqual(pagent._risk("pwsh /EncodedCommand " + safe_encoded), "")
+        self.assertIn("无法解析", pagent._risk("powershell -enc not-base64!"))
+        self.assertIn("整台机器", pagent._risk("cmd /c cmd /c cmd /c shutdown"))
 
     def test_malformed_quotes_do_not_raise(self):
         self.assertEqual(pagent._risk('echo "unterminated'), "")
@@ -212,7 +222,10 @@ class TextAndTableTests(unittest.TestCase):
         self.assertEqual(pagent._tok(2048), "2k")
         self.assertEqual(pagent._tok(512, True), "0.5k")
         cfg = _cfg(".", context=4000, max_output=1000, tools=False)
-        self.assertIn("256k", pagent._status_line([], _cfg(".", context=262144, max_output=32768)))
+        status = pagent._status_line([], _cfg(".", context=262144, max_output=32768))
+        self.assertNotIn("256k", status)
+        cap = pagent._budget(_cfg(".", context=262144, max_output=32768)) // pagent.CHARS_PER_TOKEN
+        self.assertIn(pagent._tok(cap, True), status)
         messages = [{"role": "system", "content": "x" * 9000}]
         self.assertIn("已触发裁剪", pagent._status_line(messages, cfg))
 
@@ -227,6 +240,9 @@ class TextAndTableTests(unittest.TestCase):
     def test_strip_im_and_hold_partial(self):
         self.assertEqual(pagent._strip_im("<|im_start|>\n\nhello</think>x"), "hellox")
         self.assertEqual(pagent._strip_im("a < b <div>ok</div>"), "a < b <div>ok</div>")
+        self.assertEqual(pagent._strip_im("模板 <|place_holder|> 与 <|im_sep|> 标记"),
+                         "模板 <|place_holder|> 与  标记")
+        self.assertEqual(pagent._strip_im("<|endoftext|>ok"), "ok")
         self.assertEqual(pagent._hold_partial("abc<thi"), "<thi")
         self.assertEqual(pagent._hold_partial("abc"), "")
 
@@ -244,6 +260,17 @@ class TextAndTableTests(unittest.TestCase):
         self.assertIn("┌", text)
         self.assertIn("│ 1", text)
         self.assertNotIn("|---", text)
+
+    def test_streaming_table_last_row_without_newline(self):
+        out = io.StringIO()
+        o = pagent._Out()
+        with redirect_stdout(out):
+            o.feed("| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |")
+            o.close()
+        text = out.getvalue()
+        self.assertIn("│ 3 │ 4 │", text)
+        self.assertTrue(text.rstrip().endswith("┘"))
+        self.assertEqual(text.count("┘"), 1)
 
     def test_render_tables_alignment_and_fence(self):
         src = "前\n| 名称 | 中文 |\n|:---|---:|\n| a\\|b | 数值 |\n后"
@@ -316,6 +343,23 @@ class ToolTests(BaseCase):
             {"path": "bad.txt", "content": ["x"]}))
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "bad.txt")))
 
+    def test_edit_crlf_line_endings(self):
+        p = os.path.join(self.tmp, "crlf.txt")
+        with open(p, "wb") as f:
+            f.write(b"line1\r\nline2\r\nline3\r\n")
+        with redirect_stdout(io.StringIO()):
+            out = pagent.tool_edit({"path": "crlf.txt", "old_string": "line1\nline2",
+                                    "new_string": "x\ny"})
+        self.assertIn("已替换 1 处", out)
+        with open(p, "rb") as f:
+            self.assertEqual(f.read(), b"x\r\ny\r\nline3\r\n")
+        with redirect_stdout(io.StringIO()):
+            out = pagent.tool_edit({"path": "crlf.txt", "old_string": "x\r\ny",
+                                    "new_string": "z"})
+        self.assertIn("已替换 1 处", out)
+        with open(p, "rb") as f:
+            self.assertEqual(f.read(), b"z\r\nline3\r\n")
+
     def test_edit_unique_replace_all_and_line_count(self):
         self.write("e.txt", "a\nb\na\n")
         out = io.StringIO()
@@ -344,6 +388,13 @@ class ToolTests(BaseCase):
         self.assertIn("a.py:1", out)
         self.assertNotIn("b.txt", out)
         self.assertIn("正则无效", pagent.tool_search({"pattern": "(", "path": "src"}))
+        self.write("exact.txt", "hit\n" * 5)
+        out = pagent.tool_search({"pattern": "hit", "path": "exact.txt", "max_results": 5})
+        self.assertIn("5 处匹配", out)
+        self.assertNotIn("匹配过多", out)
+        self.write("many.txt", "hit\n" * 6)
+        out = pagent.tool_search({"pattern": "hit", "path": "many.txt", "max_results": 5})
+        self.assertIn("匹配过多，只显示前 5 条", out)
         extra = tempfile.mkdtemp(prefix="pagent-extra-")
         try:
             with open(os.path.join(extra, "s.txt"), "w", encoding="utf-8") as f:
@@ -618,6 +669,47 @@ class ContextAndHttpTests(unittest.TestCase):
                     {"role": "tool", "tool_call_id": "x", "content": "r"}]
         pagent._rollback(messages)
         self.assertEqual([m["role"] for m in messages], ["system", "user"])
+
+    def test_rollback_cleans_earlier_invalid_tool_calls(self):
+        bad = {"id": "x", "type": "function",
+               "function": {"name": "write_file",
+                            "arguments": '{"path": "a.txt", "content": "unterminated'}}
+        messages = [{"role": "system", "content": "s"},
+                    {"role": "user", "content": "q"},
+                    {"role": "assistant", "content": "", "tool_calls": [bad]},
+                    {"role": "tool", "tool_call_id": "x", "content": "err"},
+                    {"role": "user", "content": "inserted"}]
+        pagent._rollback(messages)
+        self.assertEqual([m["role"] for m in messages], ["system", "user", "user"])
+        self.assertTrue(all(not m.get("tool_calls") for m in messages))
+
+    def test_invalid_tool_call_arguments_retried_without_polluting_history(self):
+        cfg = _cfg(".", tools=True)
+        seen = []
+
+        def fake_chat(messages, cfg):
+            seen.append(json.loads(json.dumps(messages, ensure_ascii=False)))
+            if len(seen) == 1:
+                return {"choices": [{"finish_reason": None, "message": {
+                    "role": "assistant", "content": "", "tool_calls": [
+                        {"id": "x", "type": "function",
+                         "function": {"name": "write_file",
+                                      "arguments": '{"path": "a.txt", "content": "cut'}}]}}]}
+            return {"choices": [{"finish_reason": "stop", "message": {
+                "role": "assistant", "content": "ok"}}]}
+
+        messages = [{"role": "system", "content": "s"},
+                    {"role": "user", "content": "q"}]
+        with mock.patch.object(pagent, "chat", side_effect=fake_chat), \
+                redirect_stdout(io.StringIO()) as out:
+            outcome = pagent.run_turn(messages, cfg)
+        self.assertEqual(outcome, "done")
+        self.assertEqual(len(seen), 2)
+        self.assertIn("不是合法 JSON", out.getvalue())
+        self.assertEqual([m["role"] for m in messages],
+                         ["system", "user", "assistant"])
+        self.assertTrue(all(not m.get("tool_calls") for m in messages))
+        self.assertTrue(all(not m.get("tool_calls") for m in seen[1]))
 
     def test_text_payload_and_friendly(self):
         self.assertEqual(pagent._text({"content": [{"type": "text", "text": "hi"},

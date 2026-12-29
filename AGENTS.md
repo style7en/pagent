@@ -40,16 +40,16 @@ python -c "import pagent; print(pagent._risk('rm -rf /tmp/x'))"   # -> '高危�
 |---|---|---|
 | 默认配置 | `DEFAULT_*`、`VERSION`、`MAX_ROUNDS`、`CHUNK`、`RETRY_*` | 所有可调常量的单一来源，每个都注明对应环境变量 |
 | 配置读取 | `_env()`、`_local_cfg()`、`load_config()` | 四层优先级合并成 `cfg` 字典 |
-| token 与上下文 | `_chars()`、`_fixed_chars()`、`_budget()`、`_tok()`、`_status_line()` | 按字符估算 token；`_budget()` 是裁剪阈值，`trim()` 与 `/status` 共用同一个算法；`_status_line()` 只报已用/窗口/百分比 |
+| token 与上下文 | `_chars()`、`_fixed_chars()`、`_budget()`、`_tok()`、`_status_line()` | 按字符估算 token；`_budget()` 是裁剪阈值，`trim()` 与 `/status` 共用同一个算法；`_status_line()` 报已用/有效预算/百分比 |
 | 沙箱 | `_ROOT`（`path`/`jail`/`extra`）、`_inside()`、`_resolve(path, write=False)` | 五个文件工具的路径围栏；`extra` 是只读例外目录（`~/.agents/skills`、剪贴板目录），写入仍受限 |
 | 高危命令识别 | `SYSTEM_CMDS`、`DELETE_CMDS`、`READ_ONLY`、`STDIN_EXECUTORS`、`STDIN_READ_FLAGS`、`_git()`、`_repo_root()`、`_recoverable()`、`_dirty()`、`_risk_delete()`、`_risk_move()`、`_risk_git()`、`_outside_quotes()`、`_risk_redirect()`、`_tokens()`、`_cmd_word()`、`_risk_seg()`、`_risk2()`、`_risk()`、`_shift_base()`、`_confirm()`、`_GRANTS` | `_risk2()` 返回 `(原因, 命令词)`；命令词是授权键，必须是**真正触发拦截的那一段**；删除类靠 `git ls-files`/`git status --ignored` 判可撤回性，通配符先展开；重定向用 `_outside_quotes()` 屏蔽引号内的 `>`，fd 前缀（`2>`）也认，只判写越界；`mv` 同时检查源与目标 |
 | 工具实现 | `tool_shell/search/read/write/edit/list` + `_run_tool()` | 全部返回字符串；错误也是字符串，不抛异常 |
 | 工具 schema | `_fn()`、`TOOLS` | 发给服务端的 function schema，`/tools` 和用量统计都读它 |
 | HTTP | `ApiError`、`HINTS`、`_friendly()`、`_retry_after()`、`_backoff()`、`_post()`、`_payload()`、`chat()` | 唯一出口是 `_post()`，重试策略都在这里 |
 | 表格渲染 | `_cw/_w/_is_row/_cells/_pad/_wrap/_fit/_table_block/_render_tables`、`class _Out` | 全角宽度计算、按终端宽度折行、SSE 逐行攒块 |
-| 模板标记清洗 | `_IM_MARK`、`_MARK_HEADS`、`_hold_partial()`、`_strip_im()` | 去掉 ChatML `<\|…\|>` 与 `</think>`；`_hold_partial` 处理被分片切开的半个标记 |
+| 模板标记清洗 | `_IM_MARK`、`_MARK_HEADS`、`_hold_partial()`、`_strip_im()` | 按已知白名单去掉 ChatML 控制标记与 `</think>`（保留正文里的其他 `<\|…\|>` 占位符）；`_hold_partial` 处理被分片切开的半个标记 |
 | 流式 | `chat_stream()` | 解析 SSE delta，攒 `tool_calls` 分片，思考段暗色打印 |
-| 上下文与轮次 | `trim()`、`run_turn()`、`_sig()`、`_norm_calls()`、`_rollback()`、`_INBOX`、`_drain_injected()` | 主循环；`trim()` 三级压缩策略；任务执行期间输入在下一轮模型请求前插入为 `user` 消息（保持 assistant/tool 配对） |
+| 上下文与轮次 | `trim()`、`run_turn()`、`_sig()`、`_norm_calls()`、`_calls_valid()`、`_rollback()`、`_INBOX`、`_drain_injected()` | 主循环；`trim()` 三级压缩策略；工具调用参数必须是合法 JSON 对象，损坏响应不入历史，`_rollback()` 清理历史里的非法 tool_calls；任务执行期间输入在下一轮模型请求前插入为 `user` 消息（保持 assistant/tool 配对） |
 | 交互终端 | `_Terminal`、`_TermStream`、`_enable_vt()`、`_win_keys()`、`_posix_keys()`、`_start_stdin_reader()` | 底部输入提示行（`[执行中] >`）与 ANSI 清行重绘；未换行输出暂存，原始按键读入并支持编辑/历史；非 TTY 回退行读取 |
 | 长期记忆与技能 | `MAX_MEMORY_CHARS`、`_read_text()`、`_memory_files()`、`_skill_meta()`、`_skills()`、`build_system()` | 启动时拼进 system 消息：长期记忆只读用户级 `~/.agents/AGENTS.md`，项目说明不走这里（由 `_context_block()` 按 `--project-instructions` 授权加载）；skills 只进 `~/.agents/skills/*/SKILL.md` 的 name/description 索引 |
 | 入口 | `status()`、`main()` | argparse、REPL、slash 命令、单次 stdin 模式 |

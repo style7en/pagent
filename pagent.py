@@ -44,7 +44,7 @@ DEFAULT_API_KEY = ""  # 对应 PAGENT_API_KEY
 DEFAULT_MODEL = ""  # 对应 PAGENT_MODEL
 # ================================================================
 
-VERSION = "0.0.27"
+VERSION = "0.0.28"
 MAX_ROUNDS = 256         # 单轮工具往返上限（PAGENT_MAX_ROUNDS / --max-rounds 可覆盖）
 REPEAT_LIMIT = 3         # 同一工具调用连续重复几次提醒模型检查（PAGENT_REPEAT_LIMIT）
 ABNORMAL_RETRIES = 2     # 空响应或输出截断最多额外重试几次
@@ -273,16 +273,16 @@ def _budget(cfg):
 
 
 def _status_line(messages, cfg):
-    """状态：当前对话占上下文的用量与百分比（1K=1024）。
+    """状态：当前对话占有效预算的用量与百分比（1K=1024）。
 
-    算上每次请求固定携带的 tools schema，跟真实请求对得上；
+    分母用与 trim() 相同的 _budget()，扣掉输出预留和 tools schema；
     达到裁剪阈值时追加提醒，提示可以 /reset。
     """
     used = (_chars(messages or []) + _fixed_chars(cfg)) // CHARS_PER_TOKEN
     cap = _budget(cfg) // CHARS_PER_TOKEN
-    pct = used * 100.0 / cfg["context"] if cfg["context"] > 0 else 0.0
+    pct = used * 100.0 / cap if cap > 0 else 0.0
     return "上下文 %s / %s tokens（%s%%）%s" % (
-        _tok(used, True), _tok(cfg["context"], True),
+        _tok(used, True), _tok(cap, True),
         "%.2f" % pct if pct < 1 else "%.1f" % pct,
         "，已触发裁剪，可 /reset" if used >= cap else "")
 
@@ -602,6 +602,19 @@ def _risk_seg(seg, depth=0, first=False, base=None):
         # 只有出现在管道后面才危险；裸 `sh`/`iex` 开头只是打开 REPL，带脚本名则是执行本地文件
         return ("", "") if first else ("把管道内容直接交给解释器执行", head)
     if head in SHELL_WRAPPERS:   # cmd /c、sh -c、powershell -Command 里的内容继续解析
+        if head in ("powershell", "pwsh"):
+            for i, t in enumerate(rest):
+                flag = t.lower()
+                if flag.startswith("/"):
+                    flag = "-" + flag[1:]
+                if flag in ("-encodedcommand", "-enc", "-ec", "-e", "-en"):
+                    if i + 1 >= len(rest):
+                        return "PowerShell 编码命令缺少参数", head
+                    try:
+                        decoded = base64.b64decode(rest[i + 1], validate=True).decode("utf-16-le")
+                    except Exception:
+                        return "无法解析的 PowerShell 编码命令", head
+                    return _risk2(decoded, depth + 1, base)
         for i, t in enumerate(rest):
             if t.lower() in ("-c", "/c", "-command"):
                 return _risk2(" ".join(rest[i + 1:]).strip().strip("\"'"), depth + 1, base)
@@ -629,7 +642,7 @@ def _risk2(cmd, depth=0, base=None):
     能力边界：只做静态识别，python -c / 编译执行等无法覆盖；
     宁可漏判也不误判（误判会让用户每次都被打断）。
     """
-    if depth > 1:
+    if depth > 4:
         return "", ""
     base = base or _ROOT["path"]
     for m in re.finditer(r"\$\(([^()]*)\)|`([^`]*)`", cmd):   # 命令替换里的内容也要看
@@ -822,13 +835,17 @@ def tool_search(a):
         for i, line in enumerate(raw.decode("utf-8", "replace").splitlines(), 1):
             if rx.search(line):
                 hits.append("%s:%d: %s" % (name, i, line.strip()[:300]))
-                if len(hits) >= limit:
+                if len(hits) > limit:
                     break
-        if len(hits) >= limit:
+        if len(hits) > limit:
             break
     if not hits:
         return "无匹配（扫描 %d 个文件）" % scanned
-    head = ("匹配过多，只显示前 %d 条" if len(hits) >= limit else "%d 处匹配") % len(hits)
+    if len(hits) > limit:
+        hits = hits[:limit]
+        head = "匹配过多，只显示前 %d 条" % limit
+    else:
+        head = "%d 处匹配" % len(hits)
     return _clip("%s（扫描 %d 个文件）：\n%s" % (head, scanned, "\n".join(hits)))
 
 
@@ -1022,10 +1039,24 @@ def tool_edit(a):
         return "错误：%s 不是 UTF-8 文本，无法按文本编辑" % path
     except OSError as e:
         return _err(e)
-    hits = text.count(old)
+    lf_old = old.replace("\r\n", "\n")
+    lf_new = new.replace("\r\n", "\n")
+    tries = [(old, new)]
+    for pair in ((lf_old.replace("\n", "\r\n"), lf_new.replace("\n", "\r\n")),
+                 (lf_old, lf_new)):
+        if pair[0] != old and pair not in tries:
+            tries.append(pair)
+    hits = 0
+    for try_old, try_new in tries:
+        hits = text.count(try_old)
+        if hits:
+            old, new = try_old, try_new
+            break
     if hits == 0:
         return ("错误：未找到 old_string。必须与文件内容逐字符一致（含缩进、空行、标点），"
                 "行号前缀不属于文件内容。请重新 read_file 核对后再试。")
+    if "\r\n" in text and "\n" in new:
+        new = new.replace("\r\n", "\n").replace("\n", "\r\n")
     if hits > 1 and not a.get("replace_all"):
         return ("错误：old_string 在文件中出现 %d 次，不唯一。请把它扩展成更长的上下文使其唯一，"
                 "或传 replace_all=true 全部替换。" % hits)
@@ -1589,8 +1620,13 @@ def _render_tables(text):
     return "\n".join(out)
 
 
-_IM_MARK = re.compile(r"<\|[^<>|\n]{0,40}\|>|</?(?:think|thinking)>|\[/?(?:think|thinking)\]",
-                      re.IGNORECASE)
+_IM_MARK = re.compile(
+    r"<\|(?:im_start|im_end|im_sep|endoftext|endofprompt|file_sep|"
+    r"fim_prefix|fim_middle|fim_suffix|fim_pad|repo_name|"
+    r"begin_of_text|eot_id|start_header_id|end_header_id|"
+    r"start_of_turn|end_of_turn|python_tag|system|user|assistant|tool|observation|"
+    r"reserved_special_token_\d+)\|>"
+    r"|</?(?:think|thinking)>|\[/?(?:think|thinking)\]", re.IGNORECASE)
 _MARK_HEADS = ("<|", "<think", "</think", "<thinking", "</thinking",
               "[think", "[/think", "[thinking", "[/thinking")   # 可能被分片切开的标记开头
 
@@ -1664,14 +1700,18 @@ class _Out:
         sys.stdout.flush()
 
     def close(self):
-        """收尾：补上尾部残留，再吐完攒着的表格；最后半行不加换行，留给调用方补。"""
+        """收尾：先把尾部残留并入表格块，再吐完攒着的表格；最后半行不加换行。"""
         if self.hold:
             self.buf += self.hold
             self.hold = ""
-        self._flush()
         if self.buf:
-            sys.stdout.write(_clean(self.buf))
-            self.buf = ""
+            line, self.buf = self.buf, ""
+            if not self.fence and (_is_row(line) or (self.block and _SEP.match(line))):
+                self.block.append(line)
+            else:
+                self._flush()
+                sys.stdout.write(_clean(line))
+        self._flush()
         sys.stdout.flush()
 
 
@@ -1844,11 +1884,37 @@ def _norm_calls(calls):
     """归一化 tool_calls：只保留 id/type/function，避免把服务端私有字段回传导致校验失败。"""
     out = []
     for c in calls or []:
+        if not isinstance(c, dict):
+            continue
         fn = c.get("function") or {}
+        raw = fn.get("arguments")
+        if isinstance(raw, str):
+            args = raw or "{}"
+        elif raw is None:
+            args = "{}"
+        else:
+            args = ""
+            with suppress(TypeError, ValueError):
+                args = json.dumps(raw, ensure_ascii=False)
         out.append({"id": c.get("id", ""), "type": "function",
                     "function": {"name": fn.get("name", "") or "",
-                                 "arguments": _clean(fn.get("arguments") or "{}")}})
+                                 "arguments": _clean(args)}})
     return out
+
+
+def _calls_valid(calls):
+    """tool_calls 的 name 非空且 arguments 必须是合法的 JSON 对象。"""
+    for c in calls or []:
+        fn = c.get("function") or {}
+        raw = fn.get("arguments")
+        if not fn.get("name") or not isinstance(raw, str):
+            return False
+        try:
+            if not isinstance(json.loads(raw), dict):
+                return False
+        except ValueError:
+            return False
+    return True
 
 
 def _sig(calls):
@@ -1894,7 +1960,7 @@ def run_turn(messages, cfg):
     limit, repeat = cfg["max_rounds"], cfg["repeat_limit"]
     last, streak = None, 0
     _GRANTS["asked"] = {}   # 新的用户请求：同类命令重新问
-    empty_retries, truncated_retries = 0, 0
+    empty_retries, truncated_retries, bad_calls_retries = 0, 0, 0
     for _ in range(limit):
         _drain_injected(messages)
         trim(messages, cfg)
@@ -1908,6 +1974,14 @@ def run_turn(messages, cfg):
             if content.strip():
                 print("\n" + _render_tables(content.strip()) + "\n")
         incomplete = finish_reason in INCOMPLETE_REASONS
+        if calls and not _calls_valid(calls) and not incomplete:
+            bad_calls_retries += 1
+            if bad_calls_retries > ABNORMAL_RETRIES:
+                raise ApiError("模型连续 %d 次返回损坏的工具调用，本轮未完成" % bad_calls_retries)
+            print("[模型返回的工具调用参数不是合法 JSON，未执行工具，正在重试（%d/%d）]"
+                  % (bad_calls_retries, ABNORMAL_RETRIES))
+            continue
+        bad_calls_retries = 0
         if not calls and not content.strip() and not incomplete:
             empty_retries += 1
             if empty_retries > ABNORMAL_RETRIES:
@@ -1963,6 +2037,18 @@ def _rollback(messages):
     """失败或中断后回滚到最后一个 user 消息，避免残留悬空 tool_calls 让下次请求 400。"""
     while len(messages) > 1 and messages[-1].get("role") != "user":
         messages.pop()
+    # 清理此前可能混进历史的非法 tool_calls 及对应 tool 结果，让会话能自愈
+    i = 1
+    while i < len(messages):
+        m = messages[i]
+        if m.get("role") == "assistant" and m.get("tool_calls") \
+                and not _calls_valid(m["tool_calls"]):
+            j = i + 1
+            while j < len(messages) and messages[j].get("role") == "tool":
+                j += 1
+            del messages[i:j]
+            continue
+        i += 1
 
 
 # ---------------------------------------------------------------- 长期记忆与技能
