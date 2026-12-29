@@ -84,7 +84,7 @@ DEFAULT_SYSTEM = (
     "shell 在本机执行（Linux 走 sh -c，Windows 走 cmd /c），命令按平台写。"
     "普通命令（沙箱内改权限、关进程、装包、覆盖文件都在此列）直接执行，不必先征求同意。"
     "只有这几类需要请求批准：写工作目录之外、删未被 git 跟踪的内容、改写远端或本地"
-    "git 历史、把网络内容喲给解释器执行、改动系统配置。批准前用一句话说明风险。"
+    "git 历史、把网络内容喂给解释器执行、改动系统配置。批准前用一句话说明风险。"
     "被拒绝就换更安全的方案。"
     "任务不明确先澄清，完成后用两三句话总结。始终用中文、简洁回答。"
 )
@@ -388,6 +388,8 @@ DELETE_CMDS = set("""
 # 只读子命令：sc query、systemctl status 不改状态，直接放行
 READ_ONLY = ("query", "status", "show", "list", "get", "info", "help", "version", "print")
 STDIN_EXECUTORS = {"sh", "bash", "zsh", "dash", "python", "python3", "node", "perl", "ruby", "iex"}
+# 让解释器从 stdin 读代码的常见标志：curl ... | python - / bash -s 都靠这些参数执行管道内容
+STDIN_READ_FLAGS = {"-", "-s", "-S", "-u", "-q", "-i", "-e", "-Su", "-sS", "--quiet"}
 SHELL_WRAPPERS = {"cmd", "powershell", "pwsh", "sh", "bash", "zsh", "dash", "env"}
 SAFE_REDIRECTS = {"/dev/null", "/dev/zero", "/dev/stdout", "/dev/stderr", "/dev/tty",
                   "nul", "nul:", "$null", "con"}
@@ -503,19 +505,47 @@ def _risk_git(rest):
     return ""
 
 
+def _outside_quotes(cmd):
+    """把引号内的字符换成等长空格，用来只在引号外找操作符（位置与原串一一对应）。"""
+    out, q = [], ""
+    for ch in cmd:
+        if q:
+            out.append(" ")
+            if ch == q:
+                q = ""
+        elif ch in ("'", '"'):
+            q = ch
+            out.append(" ")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def _risk_redirect(cmd, base=None):
-    """写入工作目录之外的重定向（>/>>）算高危。"""
+    """重定向写到工作目录之外算高危；引号内的 > 不算，2>/1> 等 fd 前缀也认。
+
+    沙箱内覆盖已有文件属任务常规动作（同 write_file），不拦；
+    判定用 _resolve(..., write=True)，避免只读例外目录被重定向写入。
+    """
     base = base or _ROOT["path"]
-    for m in re.finditer(r"(?<![0-9&])>>?\s*([^\s;&|<>()]+)", cmd):
-        target = m.group(1).strip("\"'")
-        if target.lower() in SAFE_REDIRECTS:
+    mask = _outside_quotes(cmd)
+    for m in re.finditer(r"(?<![0-9&>])\d*(>>?)", mask):
+        rest = cmd[m.end():].lstrip()   # 从原串取目标，引号内空格/路径才能保住
+        if not rest or rest[0] in "&|;<>":   # >&1 这类 fd 复制不写文件
+            continue
+        if rest[0] in ("'", '"'):
+            q, end = rest[0], 1
+            while end < len(rest) and rest[end] != q:
+                end += 1
+            target = rest[1:end]
+        else:
+            target = re.match(r"[^\s;&|<>()]+", rest).group(0)
+        if not target or target.lower() in SAFE_REDIRECTS:
             continue
         p = target if os.path.isabs(target) else os.path.join(base, target)
-        _, err = _resolve(p)
+        _, err = _resolve(p, write=True)
         if err:
             return "重定向写入工作目录之外（%s）" % target
-        if op == ">" and os.path.isfile(path):
-            return "重定向会覆盖已有文件（%s）" % target
     return ""
 
 
@@ -559,8 +589,8 @@ def _risk_seg(seg, depth=0, first=False, base=None):
         head = head[:-4]
     rest = tokens[1:]
 
-    if head in STDIN_EXECUTORS and not rest:
-        # 只有出现在管道后面才危险；裸 `sh`/`iex` 开头只是打开 REPL，不改动任何东西
+    if head in STDIN_EXECUTORS and all(t in STDIN_READ_FLAGS for t in rest):
+        # 只有出现在管道后面才危险；裸 `sh`/`iex` 开头只是打开 REPL，带脚本名则是执行本地文件
         return ("", "") if first else ("把管道内容直接交给解释器执行", head)
     if head in SHELL_WRAPPERS:   # cmd /c、sh -c、powershell -Command 里的内容继续解析
         for i, t in enumerate(rest):
@@ -1053,7 +1083,7 @@ TOOLS = [
          "new_string": {"type": "string", "description": "替换后的内容，可为空表示删除"},
          "replace_all": {"type": "boolean", "description": "为 true 时替换全部匹配（默认 false）"}},
         ["path", "old_string", "new_string"]),
-    _fn("write_file", "写文本文件，父目录自动创建。覆盖已有文件前会请求用户批准，追加或新建不请求。",
+    _fn("write_file", "写文本文件，父目录自动创建。覆盖沙箱内已有文件不请求批准，但会打印变更摘要供复核。",
         {"path": {"type": "string"}, "content": {"type": "string"},
          "mode": {"type": "string", "enum": ["overwrite", "append"]}}, ["path", "content"]),
     _fn("list_dir", "列出目录内容。", {"path": {"type": "string"}}),
@@ -1902,26 +1932,19 @@ def _read_text(path, limit=MAX_MEMORY_CHARS):
     return text
 
 
-def _memory_files(workdir):
-    """长期记忆候选：工作目录优先，再用户目录。返回 [(路径, 内容)]，去重、跳过读不到的。"""
-    home = os.path.expanduser("~")
-    cands = [os.path.join(workdir, "AGENTS.md"),
-             os.path.join(workdir, ".agents", "AGENTS.md"),
-             os.path.join(home, ".agents", "AGENTS.md")]
-    out, seen = [], set()
-    for p in cands:
-        real = os.path.realpath(p)
-        if real in seen or not os.path.isfile(p):
-            continue
-        seen.add(real)
-        text = _read_text(p)
-        if text:
-            out.append((p, text))
-    return out
+def _memory_files():
+    """用户级长期记忆 ~/.agents/AGENTS.md（用户自己放的，可信）。
+
+    项目目录里的 AGENTS.md 不算长期记忆：它属于项目说明，是否加载必须由
+    --project-instructions 显式授权，否则「未加载」提示与实际行为不符。
+    """
+    p = os.path.join(os.path.expanduser("~"), ".agents", "AGENTS.md")
+    text = _read_text(p) if os.path.isfile(p) else ""
+    return [(p, text)] if text else []
 
 
 def _skill_meta(path):
-    """仅仍 SKILL.md 的 frontmatter（--- 之间的 name / description），正文按需 read_file。"""
+    """仅读 SKILL.md 的 frontmatter（--- 之间的 name / description），正文按需 read_file。"""
     name, desc = "", ""
     try:
         with open(path, encoding="utf-8") as f:
@@ -1957,11 +1980,12 @@ def _skills():
     return out
 
 
-def build_system(workdir, base):
-    """系统提示词 = 基础提示 + 技能索引 + 长期记忆（工作目录优先）。
+def build_system(base):
+    """系统提示词 = 基础提示 + 技能索引 + 用户级长期记忆。
 
     只把「有什么技能、在哪里」写进去，正文让模型自己 read_file，
-    否则一个 skills 目录就能把上下文吃掉大半。
+    否则一个 skills 目录就能把上下文吃掉大半。项目说明不走这里，由
+    --project-instructions 单独授权加载（见 _context_block）。
     """
     parts, notes = [base], []
     sk = _skills()
@@ -1970,7 +1994,7 @@ def build_system(workdir, base):
                        + "\n" + "\n".join("- %s：%s\n  路径：%s" % (n, d or "（无描述）", p)
                                     for n, d, p in sk))
         notes.append("技能 %d 个（来自用户目录 .agents/skills）" % len(sk))
-    for path, text in _memory_files(workdir):
+    for path, text in _memory_files():
         parts.append("【长期记忆 · %s】\n%s" % (path, text))
         notes.append("记忆 %s" % path)
     return "\n\n".join(parts), notes
@@ -2104,7 +2128,7 @@ def main(argv=None):
         sys.stderr.write("无法进入 %s: %s\n" % (cfg["workdir"], e))
         return 2
 
-    notice, mem_notes = build_system(cfg["workdir"], args.system or DEFAULT_SYSTEM)
+    notice, mem_notes = build_system(args.system or DEFAULT_SYSTEM)
     messages = [{"role": "system", "content": notice}]
     context, found, loaded = _context_block(cfg)
     context_pending = True

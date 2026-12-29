@@ -230,7 +230,7 @@ C:\Users\zhangjia\AppData\Local\Temp\pagent-clip\clip-9f2c1a7d.png,这是什么�
 | 越出沙箱的写 | `>` / `>>` 写到工作目录外；`mv` 目标越界或已存在会被覆盖 |
 | 不可逆的删 | 删除**未被 git 跟踪**或有未提交改动的文件（`rm`、`Remove-Item`、`find -delete`）；`git clean -f`、`git reset --hard` |
 | 改写共享历史 | `git push --force` / `--mirror` / `--delete`、`git filter-branch` / `filter-repo`、`git rebase -i` |
-| 执行不可信代码 | 管道把内容喂给裸解释器：`curl ... \| sh`、`wget ... \| bash` |
+| 执行不可信代码 | 管道把内容喂给裸解释器：`curl ... \| sh`、`curl ... \| python -`、`wget ... \| bash -s` |
 | 改动整台机器 | `shutdown`/`reboot`、`dd`/`mkfs`/`format`/`diskpart`、`sudo`/`runas`、`systemctl`/`service`/`sc`/`reg`/`netsh`/`bcdedit` 的**写**操作 |
 
 判定细则：
@@ -239,6 +239,8 @@ C:\Users\zhangjia\AppData\Local\Temp\pagent-clip\clip-9f2c1a7d.png,这是什么�
   未被跟踪、或有未提交改动 → 会真丢东西，问。带通配符的目标（`rm -rf *`）先展开再逐个判，
   否则 `*` 本身不是现存文件，会被当成无风险。
 - **`cd` 之后的路径按新目录算**：`cd src && rm x.py` 判的是 `src/x.py`，不是 cwd 下的 `x.py`。
+- **重定向只判越界**：`>` / `>>`（含 `2>`、`1>>` 等 fd 前缀）写到工作目录外才问；
+  引号内的 `>`（如 `git log -S "a > b"`）不算重定向，沙箱内覆盖已有文件也不问。
 - **只读子命令放行**：`sc query`、`systemctl status`、`reg query` 这类不改状态，直接跑。
 - **git 丢弃类看工作区**：`git restore` / `checkout` / `switch` 只在工作区真有未提交
   改动时才问（`git diff` 为空就直接执行）；`git checkout -b` 不丢东西，不问。
@@ -310,13 +312,12 @@ C:\Users\zhangjia\AppData\Local\Temp\pagent-clip\clip-9f2c1a7d.png,这是什么�
 
 启动时自动把下面两类东西拼进系统提示词，不需要命令行参数：
 
-**长期记忆（AGENTS.md）**，按优先级读取、去重：
+**长期记忆**：只读 `~/.agents/AGENTS.md`（用户自己放在用户目录、跨项目共享，可信）。
+单个文件超过 16000 字符截断；读不到或不是 UTF-8 的静默跳过。
 
-1. `<工作目录>/AGENTS.md`
-2. `<工作目录>/.agents/AGENTS.md`
-3. `~/.agents/AGENTS.md`（用户级，所有项目共享）
-
-同一份文件只读一次；单个文件超过 16000 字符截断；读不到或不是 UTF-8 的静默跳过。
+**项目目录里的 `AGENTS.md` 不算长期记忆**，默认不加载：它由 `--project-instructions`
+单独授权后按 Git 根目录到当前目录的顺序读取（见「其它机制」）。否则就会出现
+「未加载」提示和实际把项目说明拼进 system 的自相矛盾。
 
 **技能（skills）**：扫 `~/.agents/skills/*/SKILL.md`，只把 frontmatter 里的
 `name` / `description` 和文件路径写成一份索引（几行），**正文不预加**——
@@ -326,7 +327,7 @@ C:\Users\zhangjia\AppData\Local\Temp\pagent-clip\clip-9f2c1a7d.png,这是什么�
 启动横幅里会用浅色打印加载结果，没读到东西就整行不出现：
 
 ```
-已加载：技能 1 个（来自用户目录 .agents/skills）；记忆 .\AGENTS.md
+已加载：技能 1 个（来自用户目录 .agents/skills）；记忆 C:\Users\...\.agents\AGENTS.md
 ```
 
 `--system` 只替换基础提示词，记忆与技能索引仍会追加。想临时不读，

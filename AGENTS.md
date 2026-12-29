@@ -39,8 +39,8 @@ python -c "import pagent; print(pagent._risk('rm -rf /tmp/x'))"   # -> '高危�
 | 默认配置 | `DEFAULT_*`、`VERSION`、`MAX_ROUNDS`、`CHUNK`、`RETRY_*` | 所有可调常量的单一来源，每个都注明对应环境变量 |
 | 配置读取 | `_env()`、`_local_cfg()`、`load_config()` | 四层优先级合并成 `cfg` 字典 |
 | token 与上下文 | `_chars()`、`_fixed_chars()`、`_budget()`、`_tok()`、`_status_line()` | 按字符估算 token；`_budget()` 是裁剪阈值，`trim()` 与 `/status` 共用同一个算法；`_status_line()` 只报已用/窗口/百分比 |
-| 沙箱 | `_ROOT`（`path`/`jail`/`extra`）、`_inside()`、`_resolve(path, write=False)` | 四个文件工具的路径围栏；`extra` 是只读例外目录（`~/.agents/skills`），写入仍受限 |
-| 高危命令识别 | `SYSTEM_CMDS`、`DELETE_CMDS`、`READ_ONLY`、`_git()`、`_repo_root()`、`_recoverable()`、`_dirty()`、`_risk_delete()`、`_risk_move()`、`_risk_git()`、`_risk_redirect()`、`_risk_seg()`、`_risk2()`、`_risk()`、`_shift_base()`、`_head_of()`、`_confirm()`、`_GRANTS` | `_risk2()` 返回 `(原因, 命令词)`；命令词是授权键，必须是**真正触发拦截的那一段**；删除类靠 `git ls-files`/`git status` 判可撤回性，通配符先展开 |
+| 沙箱 | `_ROOT`（`path`/`jail`/`extra`）、`_inside()`、`_resolve(path, write=False)` | 五个文件工具的路径围栏；`extra` 是只读例外目录（`~/.agents/skills`、剪贴板目录），写入仍受限 |
+| 高危命令识别 | `SYSTEM_CMDS`、`DELETE_CMDS`、`READ_ONLY`、`STDIN_EXECUTORS`、`STDIN_READ_FLAGS`、`_git()`、`_repo_root()`、`_recoverable()`、`_dirty()`、`_risk_delete()`、`_risk_move()`、`_risk_git()`、`_outside_quotes()`、`_risk_redirect()`、`_risk_seg()`、`_risk2()`、`_risk()`、`_shift_base()`、`_head_of()`、`_confirm()`、`_GRANTS` | `_risk2()` 返回 `(原因, 命令词)`；命令词是授权键，必须是**真正触发拦截的那一段**；删除类靠 `git ls-files`/`git status` 判可撤回性，通配符先展开；重定向用 `_outside_quotes()` 屏蔽引号内的 `>`，fd 前缀（`2>`）也认，只判写越界 |
 | 工具实现 | `tool_shell/search/read/write/edit/list` + `_run_tool()` | 全部返回字符串；错误也是字符串，不抛异常 |
 | 工具 schema | `_fn()`、`TOOLS` | 发给服务端的 function schema，`/tools` 和用量统计都读它 |
 | HTTP | `ApiError`、`HINTS`、`_friendly()`、`_retry_after()`、`_backoff()`、`_post()`、`_payload()`、`chat()` | 唯一出口是 `_post()`，重试策略都在这里 |
@@ -48,7 +48,7 @@ python -c "import pagent; print(pagent._risk('rm -rf /tmp/x'))"   # -> '高危�
 | 模板标记清洗 | `_IM_MARK`、`_MARK_HEADS`、`_hold_partial()`、`_strip_im()` | 去掉 ChatML `<\|…\|>` 与 `</think>`；`_hold_partial` 处理被分片切开的半个标记 |
 | 流式 | `chat_stream()` | 解析 SSE delta，攒 `tool_calls` 分片，思考段暗色打印 |
 | 上下文与轮次 | `trim()`、`run_turn()`、`_sig()`、`_norm_calls()`、`_rollback()` | 主循环；`trim()` 三级压缩策略 |
-| 长期记忆与技能 | `MAX_MEMORY_CHARS`、`_read_text()`、`_memory_files()`、`_skill_meta()`、`_skills()`、`build_system()` | 启动时拼进 system 消息：工目录 `AGENTS.md` > 工目录 `.agents/AGENTS.md` > `~/.agents/AGENTS.md`；skills 只进 `~/.agents/skills/*/SKILL.md` 的 name/description 索引 |
+| 长期记忆与技能 | `MAX_MEMORY_CHARS`、`_read_text()`、`_memory_files()`、`_skill_meta()`、`_skills()`、`build_system()` | 启动时拼进 system 消息：长期记忆只读用户级 `~/.agents/AGENTS.md`，项目说明不走这里（由 `_context_block()` 按 `--project-instructions` 授权加载）；skills 只进 `~/.agents/skills/*/SKILL.md` 的 name/description 索引 |
 | 入口 | `status()`、`main()` | argparse、REPL、slash 命令、单次 stdin 模式 |
 
 调用链：`main()` → `submit()` → `run_turn()` →（`chat` 或 `chat_stream`）→
@@ -116,7 +116,7 @@ user 与最后一次工具往返。
 
 - `_risk()` 是**静态**规则：`python -c "shutil.rmtree('.')"` 这种藏在解释器里的危险调用
   识别不出来，这是有意的能力边界（宁可漏判也不误判，误判会每次打断用户）。
-- `shell` 工具**不受路径沙箱约束**，沙箱只管四个文件工具。
+- `shell` 工具**不受路径沙箱约束**，沙箱只管五个文件工具。
 - 非交互 stdin 模式下 `_confirm()` 一律返回「拒绝」，高危命令会自动不执行——
   管道用法测试时不要指望它执行 `rm`。
 - 删除类判定会真的调 `git`（`_git()`，8 秒超时）；没 git 或不在仓库时
